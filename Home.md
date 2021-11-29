@@ -1,3 +1,3 @@
-Welcome to the Renderer Engine: **Z-Engine** wiki!
+Welcome to the Renderer Engine: **ZEngine** wiki!
 
 (Coming soon)
