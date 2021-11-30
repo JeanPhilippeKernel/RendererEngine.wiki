@@ -2,9 +2,9 @@
 
 This is an overview of what we're planning to work on, roughly prioritized.
 
-* Complete basic editor features (inspector view, project view, console view, assets view etc): We need to have the editor skeleton that can help us to interact and compose scene easily
+* Complete basic editor features (inspector view, project view, console view, assets view etc): We need to have the editor skeleton that can help us to interact and compose scenes easily
 
-* Introduce and complete support of multithreading: One crucial and foundational point of an engine is performance, have support of multithreading is a must
+* Introduce and complete support of multithreading: One crucial and foundational point of an engine is performance, having the support of multithreading is a must
 
 * Introduce support of Entity Component System: We plan to use EnTT library to add behaviour to scene entities like transformation, scripting, collision detection etc..
 
@@ -12,7 +12,7 @@ This is an overview of what we're planning to work on, roughly prioritized.
 
 * Introduce Mesh loader from different file format types (obj, gltf, collada, fbx, etc) : We need to import/export 2D/3D objects created by an artist from  3D Studio Max, Blender etc...
 
-* Introduce and complete Gizmo support for entities manipulation : We need a tool to interact with that are into a scene
+* Introduce and complete Gizmo support for entities manipulation: We need a tool to interact with that are into a scene
 
 * Improve and complete rendering pipeline (fully support of batching and instancing rendering): We need to have a performant rendering workflow that can support the rendering of 1M+ entities
 
@@ -28,4 +28,4 @@ This is an overview of what we're planning to work on, roughly prioritized.
 
 # Tentative Timeline
 
-* August 2022: Finish Born baby milestone
+* August 2022: Finish [**Born baby**](https://github.com/JeanPhilippeKernel/RendererEngine/milestone/2) milestone
