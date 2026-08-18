@@ -12,6 +12,7 @@ See also: [Engine Architecture](Engine-Architecture) for how arenas are sized an
 - [CPU Memory — Arena Allocator](#cpu-memory--arena-allocator)
 - [Allocation Macros](#allocation-macros)
 - [Scratch Arenas](#scratch-arenas)
+- [Container Ownership Rules](#container-ownership-rules)
 - [Memory Budget](#memory-budget)
 - [GPU Memory — VMA Allocator](#gpu-memory--vma-allocator)
 - [GPU Memory Domains](#gpu-memory-domains)
@@ -98,6 +99,93 @@ ZReleaseScratch(scratch);
 - Never store a pointer into a scratch arena past `ZReleaseScratch`.
 - Always pair `ZGetScratch` / `ZReleaseScratch` — no exceptions, no early returns between them.
 - Scratch arenas are **not** thread-safe across threads; each thread has its own pair.
+
+---
+
+## Container Ownership Rules
+
+**File:** `ZEngine/ZEngine/Core/Containers/Array.h`
+
+### `Array<T>` is move-only
+
+`Array<T>` has its copy constructor and copy assignment **deleted**. This is a direct consequence of arena ownership: the arena owns the backing memory block; `Array<T>` holds only a raw pointer into it. A default copy would produce a shallow alias — two `Array` objects sharing the same arena buffer. The moment either one grew (triggering `reserve`) or the arena cleared, the other would be a dangling pointer.
+
+```cpp
+Array<T>(const Array&)             = delete;  // shallow copy → dangling alias
+Array<T>& operator=(const Array&)  = delete;  // same
+```
+
+**Move is correct** because it transfers the pointer and nulls the source — single logical owner, arena retains the backing memory for its own lifetime:
+
+```cpp
+Array<T>(Array&& other) noexcept;             // steals m_data/m_size/m_capacity
+Array<T>& operator=(Array&& other) noexcept;  // same
+```
+
+### Returning `Array<T>` from a function
+
+C++17 mandatory RVO applies to prvalue returns (no copy or move fired at all). For named local returns (NRVO), the compiler elides in practice; if it can't, it falls back to the move constructor — which is correct. Before the copy was deleted, NRVO failure silently produced a wrong shallow copy.
+
+```cpp
+// Correct — NRVO applies; if not, move fires
+Array<uint32_t> BuildIndexList(ArenaAllocator* arena)
+{
+    Array<uint32_t> result;
+    result.init(arena, 64);
+    // ...
+    return result;  // NRVO or move — both correct
+}
+```
+
+### Passing `Array<T>` into functions
+
+**Never pass by value unless the callee needs to own it.** Pass by const-ref for read-only access; pass by non-const ref for in-place mutation; pass by value + caller uses `std::move` when transferring ownership:
+
+```cpp
+// Read-only — pass by const ref (no copy, no move)
+void Inspect(const Array<uint32_t>& arr);
+
+// Ownership transfer — caller moves
+void Consume(Array<uint32_t> arr);     // declaration
+Consume(std::move(my_arr));            // call site
+
+// Function that fills an Array — take by ref or return by value
+void Fill(Array<uint32_t>& out);
+```
+
+### `ArrayView<T>` for non-owning views
+
+When you need to pass or store a non-owning slice of an `Array` without taking ownership, use `ArrayView<T>`:
+
+```cpp
+struct FrameBufferSpecificationVNext
+{
+    Core::Containers::ArrayView<uint32_t> RenderTargets = {};  // view, not owner
+    ...
+};
+
+// Bind the view to the owning array:
+spec.RenderTargets = ArrayView<uint32_t>(pass.RenderTargets);
+// or implicitly via the Array& constructor:
+spec.RenderTargets = pass.RenderTargets;  // ArrayView(Array<T>&)
+```
+
+`ArrayView` is a plain `{T*, size_t}` — freely copyable, no ownership semantics.
+
+### `HashMap` / `UnorderedHashMap` with move-only values
+
+Both maps support move-only value types. Use the rvalue `insert` overload and, where the map is iterated, the iterator dereferences to `std::pair<const K&, V&>` — references, not copies:
+
+```cpp
+// Insert a move-only value:
+map.insert(key, std::move(my_array));
+
+// Range-for — value is a reference, not a copy:
+for (auto& [k, v] : my_map)
+    v.push(42u);  // direct mutation of the stored Array
+```
+
+The `insert(const K&, const V&)` overload is gated with `requires std::is_copy_assignable_v<V>` — attempting to use it with a move-only V is a compile error.
 
 ---
 

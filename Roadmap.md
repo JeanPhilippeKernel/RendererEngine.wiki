@@ -15,7 +15,7 @@ This milestone establishes the editor foundation, the asset pipeline, and the re
 | Area | What shipped |
 |---|---|
 | **ECS** | Custom sparse-set ECS: generational entity handles, `ComponentStorage<T>`, `WorldTick` DAG scheduler, `ActorManager`, `WorldCommands` deferred mutations — replaced EnTT |
-| **Memory** | 3 GB arena allocator, sub-arena budgets, scratch arena pair, `PaddedAtomic<T>`, `MemoryBudgetConfig` |
+| **Memory** | 3 GB arena allocator, sub-arena budgets, scratch arena pair, `PaddedAtomic<T>`, `MemoryBudgetConfig`; `Array<T>` made move-only (copy deleted — unsafe with arena ownership); `ArrayView<T>` non-owning view; `HashMap`/`UnorderedHashMap` move-only value support (PR [#615](https://github.com/JeanPhilippeKernel/RendererEngine/pull/615), closes #534) |
 | **VFS** | Full VFS stack (tickets 1–6): `VFSPath`, mount table, `VFSDiskBackend`, `VFSZipBackend`, `VFSScanner`, `VFSFileWatcher` (FSEvents / inotify / RDCW), `.meta` sidecars, `AssetRegistry` |
 | **Asset pipeline** | `GltfImporter` (fastgltf), `AssimpImporter`, `EnvironmentMapImporter`; `ImportCoordinator` (priority queue, dependency graph); permanent cook to `.zemesh` + `.zematerial` (JSON); `.zetextures` eliminated |
 | **Rendering** | Deferred rendering pipeline (depth pre-pass, G-buffer, lighting); global packed vertex/index buffers (256 MB each); batched mesh uploads (N submissions → 1); geometry compaction on scene reload; SkyboxPass + GridPass migrated to global buffers |
