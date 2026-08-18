@@ -1,31 +1,70 @@
 # ZEngine Roadmap
 
-This is an overview of what we're planning to work on, roughly prioritized.
+This page tracks milestones, what has shipped, and what comes next. For detailed technical status see [Engine Architecture](Engine-Architecture), [Rendering Domain](Rendering-Domain), and the [design documents](https://github.com/JeanPhilippeKernel/RendererEngine/tree/develop/ZEngine/docs).
 
-* Complete basic editor features (inspector view, project view, console view, assets view etc): We need to have the editor skeleton that can help us to interact and compose scenes easily
+---
 
-* Introduce and complete support of multithreading: One crucial and foundational point of an engine is performance, having the support of multithreading is a must
+## Milestone: First steps (0.4.0)
 
-* Introduce support of Entity Component System: We plan to use EnTT library to add behaviour to scene entities like transformation, scripting, collision detection etc..
+**Target:** 2026-09-30 · [GitHub milestone](https://github.com/JeanPhilippeKernel/RendererEngine/milestone/4)
 
-* Introduce support of Scene management (loading, serializing, deserializing, scene camera, playing/pausing/resetting etc..): We need to save into a file the scene and its entities created and import/export it on fly
+This milestone establishes the editor foundation, the asset pipeline, and the rendering plumbing needed to build scene-authoring workflows. It includes all the architectural work required before higher-level features (physics, scripting, animation) can land safely.
 
-* Introduce Mesh loader from different file format types (obj, gltf, collada, fbx, etc) : We need to import/export 2D/3D objects created by an artist from  3D Studio Max, Blender etc...
+### Shipped in 0.4.x
 
-* Introduce and complete Gizmo support for entities manipulation: We need a tool to interact with that are into a scene
+| Area | What shipped |
+|---|---|
+| **ECS** | Custom sparse-set ECS: generational entity handles, `ComponentStorage<T>`, `WorldTick` DAG scheduler, `ActorManager`, `WorldCommands` deferred mutations — replaced EnTT |
+| **Memory** | 3 GB arena allocator, sub-arena budgets, scratch arena pair, `PaddedAtomic<T>`, `MemoryBudgetConfig` |
+| **VFS** | Full VFS stack (tickets 1–6): `VFSPath`, mount table, `VFSDiskBackend`, `VFSZipBackend`, `VFSScanner`, `VFSFileWatcher` (FSEvents / inotify / RDCW), `.meta` sidecars, `AssetRegistry` |
+| **Asset pipeline** | `GltfImporter` (fastgltf), `AssimpImporter`, `EnvironmentMapImporter`; `ImportCoordinator` (priority queue, dependency graph); permanent cook to `.zemesh` + `.zematerial` (JSON); `.zetextures` eliminated |
+| **Rendering** | Deferred rendering pipeline (depth pre-pass, G-buffer, lighting); global packed vertex/index buffers (256 MB each); batched mesh uploads (N submissions → 1); geometry compaction on scene reload; SkyboxPass + GridPass migrated to global buffers |
+| **Editor UI** | Dark theme; dockable layout system (save/load `.zlayout`); content browser (VFS-backed, icons); three-state asset importer panel; status bar with panel toggles |
+| **Engine** | Main + render thread split; `MainThreadScheduler` (lock-free MPSC); `ImportCoordinator::Tick()` per frame; `FixedTimestepAccumulator`; `FrameRateCap` |
+| **Platform** | macOS Dock icon (`NSApplication`), Windows taskbar icon (PE resource via `.rc`), Linux window icon (GLFW); app icon badge design |
+| **Stability** | Zero `vkDestroyDevice` validation errors on shutdown; `VFSFileWatcher` debounce; arena-allocated Vulkan object teardown pattern |
 
-* Improve and complete rendering pipeline (fully support of batching and instancing rendering): We need to have a performant rendering workflow that can support the rendering of 1M+ entities
+### Open in 0.4.0
 
-* Introduce support of the physic engine: We need to support at least collision detection, deformation
+Key open items for the milestone to close:
 
-* Introduce scripting support (with C#):  We need to support a scripting behaviour that can be added to an entity in a scene and executed at runtime
+| Issue | Area | Description |
+|---|---|---|
+| [#604](https://github.com/JeanPhilippeKernel/RendererEngine/issues/604) | Editor | Outliner UI wired to ECS Actor system |
+| [#603](https://github.com/JeanPhilippeKernel/RendererEngine/issues/603) | Rendering | Material texture handles bound to mesh submeshes at draw time |
+| [#609](https://github.com/JeanPhilippeKernel/RendererEngine/issues/609) | ECS | 7 missing component headers (MeshComponent, NameComponent, etc.) |
+| [#606](https://github.com/JeanPhilippeKernel/RendererEngine/issues/606) | ECS | WorldCommands data race in parallel-wave systems |
+| [#607](https://github.com/JeanPhilippeKernel/RendererEngine/issues/607) | VFS | VFSOpenFlags missing `Create` and `Truncate` flags |
+| [#599](https://github.com/JeanPhilippeKernel/RendererEngine/issues/599) | Importer | Wire import options (scale, axis, normals) to importer pipeline |
+| [#601](https://github.com/JeanPhilippeKernel/RendererEngine/issues/601) | Importer | `ImportFile` progress callback never called |
+| [#602](https://github.com/JeanPhilippeKernel/RendererEngine/issues/602) | Importer | Reimport flow via stored `SourcePath` in `.meta` |
+| [#515](https://github.com/JeanPhilippeKernel/RendererEngine/issues/515) | Rendering | Cleanup RendererPasses for better RenderGraph resource management |
+| [#298](https://github.com/JeanPhilippeKernel/RendererEngine/issues/298) | Editor | Scene object picking |
 
-* Introduce and complete support of lighting: We need to support scene lighting, refraction, shadow, reflection, point-based light, directional lighting 
+---
 
-* Introduce and complete support of PBR, Geometry shading, Cubemap:  We need to support physically based rendering, mesh explosion, mesh wireframing
+## Future
 
-* Introduce support of DirectX or Vulcan API for windows platform: We need to implement platform-specific graphic API in order to increase rendering performance
+**Target:** 2027-02-01 · [GitHub milestone](https://github.com/JeanPhilippeKernel/RendererEngine/milestone/3)
 
-# Tentative Timeline
+Systems planned after 0.4.0 closes:
 
-* August 2022: Finish [**Born baby**](https://github.com/JeanPhilippeKernel/RendererEngine/milestone/2) milestone
+| System | Status | Notes |
+|---|---|---|
+| **Physics** | Planned | Jolt integration; rigid body, character controller, raycasting |
+| **Animation** | Planned | Skeletal animation, `AnimationSampleSystem`, GPU skinning |
+| **Scene serialization** | Planned | ECS-based YAML + binary formats, versioned with upgrade paths |
+| **Scripting** | Planned | C++ DLL hot-reload, Lua 5.4 scripting |
+| **Shadows** | Planned | Cascaded shadow maps, spot/point shadows |
+| **Post-processing** | Planned | Bloom, ACES tone mapping, SSAO, FXAA |
+| **IBL / Lighting** | Planned | Irradiance probes, specular reflection, PBR pipeline |
+| **GPU culling** | Planned | Frustum culling compute pass, draw call sorting |
+| **LOD** | Planned | Distance-based mesh switching |
+| **Audio** | Planned | miniaudio integration, spatial 3D audio |
+| **Networking** | Planned | GGPO rollback, GNS transport, replication |
+| **UI system** | Planned | In-game immediate-mode UI over retained tree |
+| **Text rendering** | Planned | MSDF font atlas, UTF-8 layout, localization |
+| **Plugin SDK** | Planned | C++ plugin system, Python host |
+| **Texture compression** | Planned | KTX2 / BCn / ASTC |
+| **Deferred rendering** | Planned | Full tile/cluster-based deferred path |
+| **Lightmap baking** | Planned | Offline lightmap generation |
