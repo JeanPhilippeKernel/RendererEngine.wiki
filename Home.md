@@ -1,1 +1,12 @@
-Welcome to the Renderer Engine: **ZEngine** wiki!
+# ZEngine Wiki
+
+Welcome to the ZEngine wiki — the reference documentation for the engine's architecture, systems, and design decisions.
+
+## Pages
+
+| Page | Description |
+|---|---|
+| [Engine Architecture](Engine-Architecture) | Thread model, per-frame main/render loop, cross-thread communication channels, ECS, asset pipeline, VFS, init/shutdown order |
+| [Memory Management](Memory-Management) | Arena allocator design, allocation macros, scratch arenas, GPU memory domains, Vulkan object teardown rules |
+| [Rendering Domain](Rendering-Domain) | GPU rendering pipeline, global geometry buffers, render graph and passes, RenderResourceManager, shutdown teardown |
+| [Roadmap](Roadmap) | Feature roadmap and status |
