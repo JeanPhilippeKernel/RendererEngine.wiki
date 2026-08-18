@@ -15,6 +15,7 @@ This page is the authoritative reference for the ZEngine rendering domain. Updat
 - [Builtin Geometry](#builtin-geometry)
 - [Scene Mesh Pipeline](#scene-mesh-pipeline)
 - [Material and Texture Pipeline](#material-and-texture-pipeline)
+- [Shutdown and Teardown](#shutdown-and-teardown)
 - [Known Gaps and Open Issues](#known-gaps-and-open-issues)
 
 ---
@@ -281,6 +282,52 @@ On scene load, `EditorScene::ExtractAsync` processes materials **before** meshes
 
 ---
 
+## Shutdown and Teardown
+
+**File:** `ZEngine/ZEngine/Engine.cpp` — `Engine::Deinitialize()` + `Engine::Dispose()`
+
+### Shutdown sequence
+
+```
+1.  Signal render loop to terminate
+2.  Join render thread
+3.  ECS::ActorManager::Shutdown() → ECS::Scene::Shutdown()
+4.  RRM::Shutdown()                    — QueueWaitAll, destroy upload/transfer pools, free global buffers
+5.  AssetManager::Shutdown()
+6.  AppRenderPipeline::Shutdown()      — GraphicRenderer::Deinitialize() → RenderGraph::Dispose()
+                                       — ImGUIRenderer::Deinitialize()   → RenderGraph::Dispose() + UIPass->Dispose()
+7.  VFS::Shutdown()
+8.  VulkanDevice::Deinitialize()       — QueueWaitAll, first PendingFree drain,
+                                         SwapchainPtr->Dispose() (semaphores/fences),
+                                         CommandBufferMgr::Deinitialize() (command pools),
+                                         second PendingFree drain
+9.  Window::Deinitialize()
+10. VulkanDevice::Dispose()            — final PendingFree drain, GpuMem::Shutdown(), vkDestroyDevice
+```
+
+### Arena-allocation rule for Vulkan objects
+
+All rendering objects (`CommandPool`, `Semaphore`, `Fence`, `FramebufferVNext`, `GraphicPipeline`, etc.) are arena-allocated via `ZPushStructCtorArgs`. Arena release frees raw memory pages — **C++ destructors are never called automatically**.
+
+Every subsystem must therefore call destructors **explicitly** at shutdown for any object that owns a Vulkan handle. The pattern depends on whether the class uses direct or deferred destroy:
+
+| Class | Destroy strategy | Reason |
+|---|---|---|
+| `CommandPool` | Direct — `vkDestroyCommandPool` in `~CommandPool()` | Always freed at GPU-idle points |
+| `Semaphore` / `Fence` | Deferred — `Device->DeferFree()` in destructor | Can be signalled mid-frame; deferred ensures no in-flight use |
+| `FramebufferVNext` | Direct — `vkDestroyFramebuffer` in `Dispose()` | Always called after `QueueWaitAll` or `vkDeviceWaitIdle` |
+| `GraphicPipeline` | Direct — `vkDestroyPipeline[Layout]` in `Dispose()` | Same — only disposed at known GPU-idle points |
+
+### DeferredFreeQueue
+
+`VulkanDevice::PendingFree` is a 2048-slot circular buffer. Entries are stamped with `SwapchainPtr->RenderTimelineNextValue` and drained when `completed_value >= entry.TimelineValue`. Two drains happen in `Deinitialize()` — one before and one after `SwapchainPtr->Dispose()` — and a third safety drain fires in `Dispose()` just before `vkDestroyDevice`.
+
+### RenderGraph::Resize framebuffer lifecycle
+
+On window resize, each render graph node's `Framebuffer` is disposed (`node.Framebuffer->Dispose()`) **before** a new `FramebufferVNext` is created and stored. Skipping the dispose would leak one VkFramebuffer per pass per resize.
+
+---
+
 ## Known Gaps and Open Issues
 
 | Issue | Area | Description |
@@ -291,7 +338,6 @@ On scene load, `EditorScene::ExtractAsync` processes materials **before** meshes
 | [#600](https://github.com/JeanPhilippeKernel/RendererEngine/issues/600) | Importer | `GltfImporter`: `sources::URI` embedded textures silently skipped |
 | [#601](https://github.com/JeanPhilippeKernel/RendererEngine/issues/601) | Importer | `ImportProgressCallback` never called; progress bar stays at 0% |
 | [#606](https://github.com/JeanPhilippeKernel/RendererEngine/issues/606) | ECS | `WorldCommands` passed by reference to parallel-wave systems — non-thread-safe `Array::push()` |
-| [#595](https://github.com/JeanPhilippeKernel/RendererEngine/issues/595) (PR [#611](https://github.com/JeanPhilippeKernel/RendererEngine/pull/611)) | Rendering | Skybox/grid geometry migration to global buffers — in review |
 
 ### Planned but not started
 
@@ -299,3 +345,10 @@ On scene load, `EditorScene::ExtractAsync` processes materials **before** meshes
 - GPU frustum culling via compute pre-pass (tracked in `draw-call-sorting.md`, `culling-system.md`)
 - Hot-reload geometry swap (`RRM::ScheduleSwap` stub exists, not implemented)
 - Texture batching in `FlushPendingUploads` (mesh uploads are batched; textures still per-upload)
+
+### Recently fixed
+
+| PR | Area | What was fixed |
+|---|---|---|
+| [#612](https://github.com/JeanPhilippeKernel/RendererEngine/pull/612) | Vulkan shutdown | All `vkDestroyDevice` validation errors eliminated — `CommandPool`, `Semaphore`, `Fence`, `FramebufferVNext`, and `GraphicPipeline` arena-allocated objects now have explicit teardown; `RenderGraph::Resize` framebuffer leak fixed |
+| [#611](https://github.com/JeanPhilippeKernel/RendererEngine/pull/611) | Rendering | SkyboxPass/GridPass geometry migrated into RRM global buffers; mesh upload batching (N submissions → 1); geometry compaction on scene reload |
