@@ -211,11 +211,60 @@ Both tiers share the same `ComponentStorage<T>` sparse-set arrays. `Scene::ForEa
 
 **Simulation order each fixed step (step 6 of main loop):**
 ```
-WorldTick::Tick       — ECS systems in DAG order; parallel wave if no write conflicts
-WorldCommands::Flush  — deferred spawn/destroy/add-component applied atomically
-ActorManager::Tick    — Actor::OnTick() on all live actors
+WorldTick::Tick            — systems run in DAG-ordered waves; parallel waves use staging buffers
+WorldCommands::Flush       — deferred spawn/destroy/add-component applied atomically
+ActorManager::Tick(dt)     — Actor::OnTick() on all live actors
 Scene::SnapshotTransforms  — PreviousPosition ← Position (for interpolation)
 ```
+
+### WorldTick — System Scheduler
+
+`WorldTick` builds a DAG from registered systems and runs them in topological wave order. Systems in the same wave have no component conflicts (verified at `Commit()`) and run in parallel on the ThreadPool.
+
+```
+Wave 0:  PhysicsSystem                    ← single → inline on main thread
+Wave 1:  RenderCullSystem, AudioSystem    ← parallel → ThreadPool workers
+Wave 2:  ParticleSpawnSystem              ← single → inline on main thread
+```
+
+**Registration:**
+```cpp
+SystemID phys = tick.RegisterSystem(PhysicsSystem, {
+    .ReadMask     = MaskBit(ComponentTypeOf<RigidBodyComponent>()),
+    .WriteMask    = MaskBit(ComponentTypeOf<TransformComponent>()),
+    .UsesCommands = false,
+});
+```
+
+`UsesCommands = true` marks systems that call `WorldCommands` — documentation only; staging buffers are assigned unconditionally in parallel waves.
+
+See `system-scheduler.md` for the full DAG construction and wave execution design.
+
+### WorldCommands — Deferred Mutations
+
+Calling `scene.AddComponent()` or `scene.DestroyEntity()` directly from a system is unsafe — it mutates storage arrays while other workers may be iterating them. `WorldCommands` defers all structural mutations to after the wave completes.
+
+**Thread safety in parallel waves (fixed in [#606](https://github.com/JeanPhilippeKernel/RendererEngine/issues/606)):**
+
+`WorldCommands` is not thread-safe. In a parallel wave, each system receives its own private staging `WorldCommands` rather than the shared one. After the wave barrier, the main thread merges all staging buffers into the authoritative buffer in submission order via `WorldCommands::Merge()`. `SpawnCallbackIndex` values are offset-corrected on merge.
+
+```
+Parallel wave execution:
+  worker 0 → staging[0].SpawnEntity(...)    ← private, no contention
+  worker 1 → staging[1].AddComponent(...)   ← private, no contention
+  barrier
+  main: commands.Merge(staging[0])
+        commands.Merge(staging[1])
+
+Single-system wave:
+  inline: fn(scene, dt, commands)           ← shared buffer, zero overhead
+```
+
+Staging buffers are pre-allocated at `Commit()` (one per system, arena-backed) and reused every frame via `Clear()` — no heap allocation after the first exercised frame.
+
+### Actor system and WorldCommands
+
+`Actor::OnTick()` runs **after** `WorldCommands::Flush` so Actors always see the post-flush entity state. Actors may call `ActorManager::Create<T>()` and `ActorManager::Destroy()` directly from `OnTick()` — these are safe because they execute on the main thread after all ECS wave activity has completed.
 
 **Not yet wired (issue [#604](https://github.com/JeanPhilippeKernel/RendererEngine/issues/604)):**
 `Scene::FillRenderableTransforms()` is implemented but never called — ECS transforms do not flow to the GPU `TransformSB`. The renderer currently reads transforms from `RenderScene::MeshInstance[]`.

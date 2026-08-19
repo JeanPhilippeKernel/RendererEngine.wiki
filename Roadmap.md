@@ -23,6 +23,10 @@ This milestone establishes the editor foundation, the asset pipeline, and the re
 | **Engine** | Main + render thread split; `MainThreadScheduler` (lock-free MPSC); `ImportCoordinator::Tick()` per frame; `FixedTimestepAccumulator`; `FrameRateCap` |
 | **Platform** | macOS Dock icon (`NSApplication`), Windows taskbar icon (PE resource via `.rc`), Linux window icon (GLFW); app icon badge design |
 | **Stability** | Zero `vkDestroyDevice` validation errors on shutdown; `VFSFileWatcher` debounce; arena-allocated Vulkan object teardown pattern |
+| **ECS** | 7 component headers: `MeshComponent`, `NameComponent`, `UUIDComponent`, `MaterialComponent`, `LightComponent`, `CameraComponent`, `RigidBodyComponent` (PR [#619](https://github.com/JeanPhilippeKernel/RendererEngine/pull/619)); `ActorTest.cpp` + duplicate-EntityID guard (PR [#620](https://github.com/JeanPhilippeKernel/RendererEngine/pull/620)); `WorldCommands` per-system staging buffers — eliminates parallel-wave data race (PR [#628](https://github.com/JeanPhilippeKernel/RendererEngine/pull/628), closes [#606](https://github.com/JeanPhilippeKernel/RendererEngine/issues/606)) |
+| **VFS** | `VFSOpenFlags::Create` + `Truncate` for atomic-write protocol (PR [#621](https://github.com/JeanPhilippeKernel/RendererEngine/pull/621), closes [#607](https://github.com/JeanPhilippeKernel/RendererEngine/issues/607)) |
+| **Swapchain** | `RecreationState` machine replaces `HasRecreationPending` bool — fixes resize hang on Linux/Mesa Intel; `vkDeviceWaitIdle` removed; `OnSwapchainResized` callback for synchronous render target resize (PR [#623](https://github.com/JeanPhilippeKernel/RendererEngine/pull/623), closes [#568](https://github.com/JeanPhilippeKernel/RendererEngine/issues/568)) |
+| **CrashHandler** | Signal handler no longer clobbers `OnCrash` message when `backtrace()` triggers SIGSEGV in Release builds; `SignalOrException` copied into struct buffer (PR [#624](https://github.com/JeanPhilippeKernel/RendererEngine/pull/624), [#625](https://github.com/JeanPhilippeKernel/RendererEngine/pull/625)) |
 
 ### Open in 0.4.0
 
@@ -32,9 +36,6 @@ Key open items for the milestone to close:
 |---|---|---|
 | [#604](https://github.com/JeanPhilippeKernel/RendererEngine/issues/604) | Editor | Outliner UI wired to ECS Actor system |
 | [#603](https://github.com/JeanPhilippeKernel/RendererEngine/issues/603) | Rendering | Material texture handles bound to mesh submeshes at draw time |
-| [#609](https://github.com/JeanPhilippeKernel/RendererEngine/issues/609) | ECS | 7 missing component headers (MeshComponent, NameComponent, etc.) |
-| [#606](https://github.com/JeanPhilippeKernel/RendererEngine/issues/606) | ECS | WorldCommands data race in parallel-wave systems |
-| [#607](https://github.com/JeanPhilippeKernel/RendererEngine/issues/607) | VFS | VFSOpenFlags missing `Create` and `Truncate` flags |
 | [#599](https://github.com/JeanPhilippeKernel/RendererEngine/issues/599) | Importer | Wire import options (scale, axis, normals) to importer pipeline |
 | [#601](https://github.com/JeanPhilippeKernel/RendererEngine/issues/601) | Importer | `ImportFile` progress callback never called |
 | [#602](https://github.com/JeanPhilippeKernel/RendererEngine/issues/602) | Importer | Reimport flow via stored `SourcePath` in `.meta` |
