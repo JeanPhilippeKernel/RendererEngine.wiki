@@ -7,6 +7,7 @@ Welcome to the ZEngine wiki — the reference documentation for the engine's arc
 | Page | Description |
 |---|---|
 | [Engine Architecture](Engine-Architecture) | Thread model, per-frame main/render loop, cross-thread communication channels, ECS, asset pipeline, VFS, init/shutdown order |
-| [Memory Management](Memory-Management) | Arena allocator design, allocation macros, scratch arenas, GPU memory domains, Vulkan object teardown rules |
+| [Memory Management](Memory-Management) | Arena allocator design, allocation macros, scratch arenas, memory budget, GPU memory domains, Vulkan object teardown rules |
 | [Rendering Domain](Rendering-Domain) | GPU rendering pipeline, global geometry buffers, render graph and passes, RenderResourceManager, shutdown teardown |
+| [Asset Manager](Asset-Manager) | CPU-side asset registry, ingest pipeline (mesh/texture/material), GPU material binding, thread safety, initialization contract |
 | [Roadmap](Roadmap) | Feature roadmap and status |

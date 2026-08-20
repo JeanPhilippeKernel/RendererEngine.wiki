@@ -1,6 +1,8 @@
 # Rendering Domain
 
-This page is the authoritative reference for the ZEngine rendering domain. Update it whenever a significant change lands in `develop`.
+Authoritative reference for the ZEngine rendering domain. Update it whenever a significant change lands in `develop`.
+
+See also: [Engine Architecture](Engine-Architecture) · [Asset Manager](Asset-Manager) · [Memory Management](Memory-Management)
 
 ---
 
@@ -22,25 +24,23 @@ This page is the authoritative reference for the ZEngine rendering domain. Updat
 
 ## Architecture Overview
 
-```
-┌───────────────────────────────────────────────────────┐
-│                    EngineContext                       │
-│                                                       │
-│  ECS::Scene   ActorManager   WorldTick                │
-│       │                                               │
-│       │ (bridge not yet wired — issue #604)           │
-│       ▼                                               │
-│  RenderScene::MeshInstance[]                          │
-│       │                                               │
-│       ▼                                               │
-│  AppRenderPipeline                                    │
-│       │  builds SubMeshAllocation[] + DrawIndirect    │
-│       ▼                                               │
-│  RenderResourceManager ◄── AssetRegistry callbacks   │
-│       │  global VB / global IB / image slots         │
-│       ▼                                               │
-│  RenderGraph ── pass DAG ── VulkanDevice              │
-└───────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    ecs["ECS::Scene\nActorManager\nWorldTick"]
+    bridge["ECS → Render bridge\nnot yet wired — issue #604"]
+    rs["RenderScene::MeshInstance[]"]
+    arp["AppRenderPipeline\nbuilds SubMeshAllocation[]\nVkDrawIndirectCommand[]"]
+    rrm["RenderResourceManager\nglobal VB / global IB\nbindless TextureArray\nMatSB upload"]
+    registry["AssetRegistry callbacks\nOnAssetReady → m_pending"]
+    rg["RenderGraph\npass DAG"]
+    dev["VulkanDevice\nVMA, command pools\nswapchain, semaphores"]
+
+    ecs -->|bridge not wired| bridge -.-> rs
+    rs --> arp
+    arp --> rrm
+    registry --> rrm
+    rrm --> rg
+    rg --> dev
 ```
 
 **Key design rule:** Neither `AssetManager` nor `ECS` know about GPU resources directly. All GPU lifetime flows through `RenderResourceManager`.
@@ -52,8 +52,8 @@ This page is the authoritative reference for the ZEngine rendering domain. Updat
 | Thread | Responsibilities |
 |---|---|
 | Main thread | Fixed-timestep ECS simulation, builds FramePacket, posts to render thread |
-| Render thread | `AppRenderPipeline::BeginFrame` → `RRM::BeginFrame` → `FlushPendingUploads` → `RenderGraph::Execute` → present → `RRM::EndFrame` |
-| Asset/import thread | `AssetManager::IngestMesh` / `IngestTextures` → pushes `PendingUpload` entries via `m_pending_mutex` |
+| Render thread | `BeginFrame` → `FlushPendingUploads` → `RenderGraph::Execute` → present → `EndFrame` |
+| Asset/import thread | `AssetManager::IngestMesh` / `IngestTextures` → pushes `PendingUpload` via `m_pending_mutex` |
 
 `FlushPendingUploads` is the only point where GPU uploads happen. The asset thread never touches Vulkan directly.
 
@@ -61,30 +61,35 @@ This page is the authoritative reference for the ZEngine rendering domain. Updat
 
 ## Per-Frame Flow
 
-```
-Main thread                          Render thread
-──────────────────────────────────   ──────────────────────────────────
-WorldTick::Tick (ECS)                Swapchain::AcquireNextImage
-ActorManager::Tick                   RRM::BeginFrame(frame_index)
-Scene::SnapshotTransforms              └─ FlushPendingUploads
-Build FramePacket              ──►       └─ ResetGeometryBuffersInternal (if flagged)
-                                         └─ BeginBatchUpload
-                                         └─ DoUploadMesh × N  (all meshes)
-                                         └─ EndBatchUpload     (1 GPU submission)
-                                         └─ DoUploadTexture × M (per-texture)
-                                   AppRenderPipeline::Tick (if InstancesDirty)
-                                     └─ Rebuild SubMeshAllocation[]
-                                     └─ Upload TransformSB + DrawDataSB
-                                     └─ Upload VkDrawIndirectCommand[]
-                                   RenderGraph::Execute
-                                     └─ DepthPrePass
-                                     └─ SkyboxPass
-                                     └─ GridPass
-                                     └─ GbufferPass
-                                     └─ LightingPass
-                                   Swapchain::Present
-                                   RRM::EndFrame(frame_index)
-                                     └─ Drain deferred deletions
+```mermaid
+sequenceDiagram
+    participant Main as Main Thread
+    participant Render as Render Thread
+
+    Main->>Main: WorldTick::Tick (ECS)
+    Main->>Main: ActorManager::Tick
+    Main->>Main: Scene::SnapshotTransforms
+    Main->>Render: Build FramePacket → Mailbox write
+
+    Render->>Render: Swapchain::AcquireNextImage
+    Render->>Render: RRM::BeginFrame(frame_index)
+    Note over Render: FlushPendingUploads
+    Render->>Render: ResetGeometryBuffersInternal (if scene reload)
+    Render->>Render: BeginBatchUpload
+    Render->>Render: DoUploadMesh × N — ONE GPU submission
+    Render->>Render: EndBatchUpload
+    Render->>Render: DoUploadTexture × M (per-texture timeline)
+
+    Render->>Render: AppRenderPipeline::Tick (if InstancesDirty)
+    Note over Render: Rebuild SubMeshAllocation[]
+    Render->>Render: Upload TransformSB + DrawDataSB + DrawIndirect[]
+
+    Render->>Render: RenderGraph::Execute
+    Note over Render: DepthPrePass → SkyboxPass → GridPass → GbufferPass → LightingPass
+
+    Render->>Render: ImGuiRenderer::Render
+    Render->>Render: Swapchain::Present
+    Render->>Render: RRM::EndFrame — drain DeferredFreeQueue
 ```
 
 ---
@@ -93,99 +98,77 @@ Build FramePacket              ──►       └─ ResetGeometryBuffersIntern
 
 **File:** `ZEngine/ZEngine/Rendering/RenderResourceManager.h/.cpp`
 
-Single authority over GPU buffer and image lifetime. Sits between the asset layer and the GPU layer.
+Single authority over GPU buffer and image lifetime.
 
 ### Responsibilities
 
-| Area | What RRM does |
-|---|---|
-| Geometry | Owns `m_global_vertex_buf` (256 MB) and `m_global_index_buf` (256 MB); appends mesh data via `DoUploadMesh`; tracks byte cursors |
-| Textures | Allocates VkImages; manages per-frame timeline semaphores for upload synchronisation |
-| Pending queue | Thread-safe `m_pending[MAX_PENDING]` array drained in `FlushPendingUploads` |
-| Deferred deletion | `DeferredFreeQueue` ensures GPU resources are not freed while in-flight frames still reference them |
-| Hot-reload | `ScheduleSwap` stubs exist; not yet implemented |
-| Fallback texture | `GetOrCreateFallbackTexture` writes a 4×4 (255, 20, 147) hot-pink PNG and uploads on first call |
-
-### Key public API
-
-```cpp
-void         Initialize(VulkanDevice*, AssetRegistry*);
-void         BeginFrame(uint32_t frame_index);   // flushes pending uploads
-void         EndFrame(uint32_t frame_index);     // drains deferred deletions
-
-BufferHandle UploadMesh(AssetHandle);            // enqueues; actual upload in BeginFrame
-ImageHandle  UploadTexture(AssetHandle);         // enqueues; actual upload in BeginFrame
-
-bool         GetMeshOffsets(BufferHandle, uint32_t& vtx_offset, uint32_t& idx_offset) const;
-BufferHandle FindMeshBuffer(const uuids::uuid&) const;
-
-const BufferView* GetGlobalVertexBuffer() const;
-const BufferView* GetGlobalIndexBuffer()  const;
-
-void RegisterBuiltinGeometry(const void* vtx_data, size_t vtx_bytes,
-                              const uint32_t* idx_data, uint32_t idx_count,
-                              uint32_t& out_vtx_offset, uint32_t& out_idx_offset);
-
-void ResetGeometryBuffers();  // thread-safe; compacts global buffers on next BeginFrame
+```mermaid
+graph LR
+    geo["Geometry\nOwns global_vertex_buf (256 MB)\nglobal_index_buf (256 MB)\nappends via DoUploadMesh\ntracks byte cursors"]
+    tex["Textures\nAllocates VkImages\nper-frame timeline semaphores\nbindless TextureArray"]
+    pending["Pending queue\nthread-safe m_pending[256]\ndrained in FlushPendingUploads"]
+    deferred["Deferred deletion\nDeferredFreeQueue (2048 slots)\nstamped with timeline value\ndrains when GPU completes"]
+    fallback["Fallback texture\n4×4 hot-pink (255,20,147)\nGetOrCreateFallbackTexture()"]
 ```
 
 ### Upload command buffer
 
-RRM owns a dedicated upload command pool (`m_upload_pool`, `m_upload_cmd`, `m_upload_fence`) isolated from the swapchain timeline. This prevents geometry uploads from entering the swapchain semaphore chain.
-
-In batch mode (`BeginBatchUpload` / `EndBatchUpload`) all `vkCmdCopyBuffer` calls are recorded into one command buffer and submitted in a single `vkQueueSubmit + vkWaitForFences`.
+RRM owns a dedicated upload command pool (`m_upload_pool`, `m_upload_cmd`, `m_upload_fence`) isolated from the swapchain timeline. In batch mode all `vkCmdCopyBuffer` calls are recorded into one command buffer and submitted in a single `vkQueueSubmit + vkWaitForFences`.
 
 ---
 
 ## Global Geometry Buffers
 
-All scene geometry — including builtin passes — lives in two device-local packed buffers:
+All scene geometry lives in two device-local packed buffers:
 
 | Buffer | Size | Usage flags |
 |---|---|---|
 | `m_global_vertex_buf` | 256 MB | `STORAGE_BUFFER \| VERTEX_BUFFER \| TRANSFER_DST` |
 | `m_global_index_buf` | 256 MB | `STORAGE_BUFFER \| INDEX_BUFFER \| TRANSFER_DST` |
 
-### Layout (example after scene load)
-
+```mermaid
+graph LR
+    subgraph VB["global_vertex_buf (256 MB)"]
+        SkyV["SkyboxPass\n8 DrawVertex\nregistered at Setup"]
+        GridV["GridPass\n4 DrawVertex\nregistered at Setup"]
+        SceneV["Scene mesh data\nDoUploadMesh per asset →"]
+        CurV["vtx_cursor →"]
+    end
+    subgraph IB["global_index_buf (256 MB)"]
+        SkyI["SkyboxPass\n36 uint32"]
+        GridI["GridPass\n6 uint32"]
+        SceneI["Scene mesh indices\nDoUploadMesh per asset →"]
+        CurI["idx_cursor →"]
+    end
 ```
-m_global_vertex_buf  (256 MB)
-  [0 .. skybox_end)      SkyboxPass  — 8 DrawVertex  (registered at Setup)
-  [skybox_end .. grid_end)  GridPass — 4 DrawVertex  (registered at Setup)
-  [grid_end .. cursor)   Scene mesh data — uploaded per asset by DoUploadMesh
 
-m_global_index_buf   (256 MB)
-  [0 .. skybox_idx_end)    36 uint32 (skybox cube)
-  [skybox_idx_end .. grid_idx_end)   6 uint32 (grid quad)
-  [grid_idx_end .. cursor)  Scene mesh indices
-```
-
-### DrawVertex format (8 floats = 32 bytes)
-
+**DrawVertex format (32 bytes):**
 ```
 offset  0 : float x, y, z      (position)
 offset 12 : float nx, ny, nz   (normal)
 offset 24 : float u, v          (UV)
 ```
 
-All passes use stride = 32 (`sizeof(float) * 8`). Passes that only need position (skybox, grid) zero out the unused fields.
-
-### Cursor mechanics
-
-- `m_vtx_cursor` and `m_idx_cursor` are append-only byte offsets.
-- `MeshSlot { VtxOffset, IdxOffset, VtxCount, IdxCount }` stores element-count (not byte) offsets.
-- `GetMeshOffsets(handle, vtx_out, idx_out)` returns element offsets for `DrawIndexed` calls.
+Passes that only need position (skybox, grid) zero out the unused fields. All passes use stride = 32 (`sizeof(float) * 8`).
 
 ### Compaction on scene reload
 
-When `EditorScene::ExtractAsync` begins, it calls `RRM::ResetGeometryBuffers()` (atomic flag). On the next `BeginFrame`, `FlushPendingUploads` executes `ResetGeometryBuffersInternal()` before processing uploads:
+```mermaid
+sequenceDiagram
+    participant Editor as EditorScene::ExtractAsync
+    participant RRM as RenderResourceManager
+    participant GPU as GPU
 
-1. `m_vtx_cursor = 0`, `m_idx_cursor = 0`
-2. All `MeshSlot` entries cleared (Generation = 0 → old handles fail validation)
-3. `m_uuid_to_buffer` map cleared (old `BufferHandle`s not reachable via `FindMeshBuffer`)
-4. New scene meshes upload from offset 0 in a single batched submission
+    Editor->>RRM: ResetGeometryBuffers() — atomic flag
+    Note over RRM: Next BeginFrame
+    RRM->>RRM: ResetGeometryBuffersInternal()
+    RRM->>RRM: vtx_cursor = 0, idx_cursor = 0
+    RRM->>RRM: all MeshSlots cleared (Generation = 0)
+    RRM->>RRM: uuid_to_buffer map cleared
+    RRM->>GPU: new scene meshes upload from offset 0 (single batched submit)
+```
 
-**Note:** Builtin geometry (skybox, grid) is registered at pass `Setup()` time, which runs before scene loads. Their offsets are stable for the lifetime of the pass; compaction does not affect them since `RegisterBuiltinGeometry` runs independently of `DoUploadMesh`.
+Builtin geometry (skybox, grid) is registered at pass `Setup()` before any scene loads — their offsets are stable and unaffected by compaction.
 
 ---
 
@@ -193,29 +176,20 @@ When `EditorScene::ExtractAsync` begins, it calls `RRM::ResetGeometryBuffers()` 
 
 **Files:** `ZEngine/ZEngine/Rendering/Renderers/RendererPasses.h/.cpp`
 
-The render graph is a DAG of `IRenderGraphCallbackPass` nodes. Each pass implements `Setup`, `Compile`, and `Execute`. The graph visits them in dependency order on the render thread.
+```mermaid
+flowchart LR
+    DP["DepthPrePass\ndepth_prepass_scene shader\nDrawIndirect — all scene meshes\ndepth only"]
+    SP["SkyboxPass\nskybox shader\nDrawIndexed(36)\nbuiltin cube"]
+    GP["GridPass\ninfinite_grid shader\nDrawIndexed(6)\nbuiltin quad"]
+    GBP["GbufferPass\ng_buffer shader\nDrawIndirect — all scene meshes\nfull G-buffer"]
+    LP["LightingPass\ndeferred_lighting shader\nDraw(3)\nfull-screen triangle"]
 
-### Pass summary
-
-| Pass | Shader | Geometry source | Draw call |
-|---|---|---|---|
-| `DepthPrePass` | `depth_prepass_scene` | global VB/IB via `DrawIndirect` | `vkCmdDrawIndirect` |
-| `SkyboxPass` | `skybox` | global VB/IB — 8 vertices, 36 indices | `DrawIndexed(36, 1, idx_off, vtx_off, 0)` |
-| `GridPass` | `infinite_grid` | global VB/IB — 4 vertices, 6 indices | `DrawIndexed(6, 1, idx_off, vtx_off, 0)` |
-| `GbufferPass` | `g_buffer` | global VB/IB via `DrawIndirect` | `vkCmdDrawIndirect` |
-| `LightingPass` | `deferred_lighting` | full-screen triangle (no VB) | `Draw(3, 1, 0, 0)` |
+    DP --> SP --> GP --> GBP --> LP
+```
 
 ### Scene passes (DepthPrePass, GbufferPass)
 
-These use `vkCmdDrawIndirect` with a pre-built `VkDrawIndirectCommand[]` array uploaded into the per-frame `FrameHeap`. `AppRenderPipeline::Tick` rebuilds the array whenever `InstancesDirty` is set, from the `SubMeshAllocation[]` built by iterating `RenderScene::MeshInstance[]`.
-
-### SkyboxPass
-
-Enabled only when `EnvMapPath` is set. Disabled (`Execute` early-returns) when the env map texture is invalid.
-
-### GridPass
-
-Always draws. `GridPushConstantData` controls cell size, fade radius, line width, axis colours, and `GroundY` offset.
+Use `vkCmdDrawIndirect` with a pre-built `VkDrawIndirectCommand[]` array uploaded into the per-frame `FrameHeap`. `AppRenderPipeline::Tick` rebuilds the array whenever `InstancesDirty` is set.
 
 ---
 
@@ -226,29 +200,20 @@ Always draws. `GridPushConstantData` controls cell size, fade radius, line width
 - **Skybox:** 8 vertices (unit cube), normals and UVs zeroed
 - **Grid:** 4 vertices (flat quad ±1000 units at Y=0), up-normal (0,1,0), UVs mapped to XZ
 
-The returned element offsets are stored as `m_vtx_offset` / `m_idx_offset` on the pass and passed directly to `DrawIndexed`.
-
 ---
 
 ## Scene Mesh Pipeline
 
-```
-Source file (.glb / .fbx)
-    │
-    ▼  ImportFile  (GltfImporter / AssimpImporter)
-Cooked artifacts  (.zemesh  /  .zematerial  /  Assets/Textures/…)
-    │
-    ▼  EditorScene::ExtractAsync
-AssetCodec::DeserializeMeshAssetFile  →  AssetMesh + AssetNodeHierarchy (CPU RAM)
-    │
-    ▼  AssetManager::IngestMesh
-AssetRegistry::SetState(Loaded)  →  RRM::OnAssetReady  →  m_pending[]
-    │
-    ▼  RRM::FlushPendingUploads (render thread, next BeginFrame)
-DoUploadMesh  →  AppendToGlobalBuffer (vtx + idx)  →  MeshSlot registered
-    │
-    ▼  AppRenderPipeline::Tick (when InstancesDirty)
-GetMeshOffsets  →  SubMeshAllocation  →  VkDrawIndirectCommand  →  DrawIndirect
+```mermaid
+flowchart TD
+    src["Source file\n.glb / .fbx"]
+    cook["GltfImporter / AssimpImporter\n(ThreadPool via ImportCoordinator)\nCook → .zemesh + .zematerial + textures"]
+    ingest["AssetManager::IngestMesh\nAssetManager::IngestTextures\nAssetManager::IngestMaterial"]
+    setLoaded["AssetRegistry::SetState(Loaded)\n→ RRM::OnAssetReady → m_pending.push"]
+    flush["RRM::FlushPendingUploads\n(render thread, next BeginFrame)\nDoUploadMesh → AppendToGlobalBuffer\nMeshSlot registered"]
+    pipeline["AppRenderPipeline::Tick\n(when InstancesDirty)\nGetMeshOffsets → SubMeshAllocation\nVkDrawIndirectCommand → DrawIndirect"]
+
+    src --> cook --> ingest --> setLoaded --> flush --> pipeline
 ```
 
 ### SubMeshAllocation
@@ -257,13 +222,13 @@ Each submesh of each mesh instance produces one draw command:
 
 ```cpp
 struct SubMeshAllocation {
-    uint32_t VertexOffset;   // first DrawVertex element in global VB
-    uint32_t IndexOffset;    // first uint32 element in global IB
+    uint32_t VertexOffset;    // first DrawVertex element in global VB
+    uint32_t IndexOffset;     // first uint32 element in global IB
     uint32_t VertexCount;
     uint32_t IndexCount;
     uint32_t InstanceCount;
-    uint32_t TransformId;    // index into TransformSB
-    uint32_t MaterialId;     // index into material descriptor (currently stale — issue #603)
+    uint32_t TransformId;     // index into TransformSB
+    uint32_t MaterialId;      // index into GPUMeshMaterials / MatSB
 };
 ```
 
@@ -271,60 +236,54 @@ struct SubMeshAllocation {
 
 ## Material and Texture Pipeline
 
-`.zematerial` files are JSON (nlohmann/json). Each file holds:
-- Material UUID
-- Per-slot texture VFS paths (albedo, emissive, normal, opacity, specular)
-- Colour vectors (ambient, albedo, emissive, roughness, specular, factors)
+```mermaid
+flowchart TD
+    zematerial[".zematerial (JSON)\nMaterial UUID\nPer-slot texture VFS paths\nColour vectors"]
+    ingestMat["AssetManager::IngestMaterial\nCopy colours → GPUMeshMaterials[slot]\ntex_handle per slot:\n  1. UUID lookup → TextureHandle.Index\n  2. path fallback → IngestTexture → upload"]
+    gpuMat["GPUMeshMaterials[slot]\nMeshMaterial struct\nAlbedoMap = bindless index K\nor INVALID_MAP_HANDLE (0xFFFFFFFF)"]
+    update["GraphicRenderer::DrawScene\nevery frame:\nRRM::UpdateBuffer(MaterialBuffer, GPUMeshMaterials)"]
+    matSB["MatSB (set 0, binding 5)\nGPU storage buffer\nread by g_buffer.frag"]
+    shader["g_buffer.frag\nmat = FetchMaterial(MaterialIdx)\nif mat.AlbedoMap < 0xFFFFFFFF:\n  sample TextureArray[mat.AlbedoMap]"]
+
+    zematerial --> ingestMat --> gpuMat --> update --> matSB --> shader
+```
+
+`.zematerial` files are JSON (nlohmann/json). Texture paths are inline in `.zematerial` — `.zetextures` files are eliminated.
 
 On scene load, `EditorScene::ExtractAsync` processes materials **before** meshes so texture handles are available when mesh submeshes reference them.
-
-`.zetextures` files are eliminated — texture paths are inline in `.zematerial`.
 
 ---
 
 ## Shutdown and Teardown
 
-**File:** `ZEngine/ZEngine/Engine.cpp` — `Engine::Deinitialize()` + `Engine::Dispose()`
+```mermaid
+flowchart TD
+    T1["Signal render loop to terminate"]
+    T2["Join render thread\nNO GPU work after this"]
+    T3["ECS::ActorManager::Shutdown\nECS::Scene::Shutdown"]
+    T4["RRM::Shutdown\nQueueWaitAll\ndestroy upload/transfer pools\nfree global buffers"]
+    T5["AssetManager::Shutdown"]
+    T6["AppRenderPipeline::Shutdown\nRenderGraph::Dispose (pipelines, framebuffers)\nImGuiRenderer::Deinitialize"]
+    T7["VFS::Shutdown"]
+    T8["VulkanDevice::Deinitialize\nQueueWaitAll\n1st PendingFree drain\nSwapchainPtr→Dispose\nCommandBufferMgr::Deinit\n2nd PendingFree drain"]
+    T9["Window::Deinitialize"]
+    T10["VulkanDevice::Dispose\nfinal PendingFree drain\nGpuMem::Shutdown\nvkDestroyDevice"]
 
-### Shutdown sequence
-
-```
-1.  Signal render loop to terminate
-2.  Join render thread
-3.  ECS::ActorManager::Shutdown() → ECS::Scene::Shutdown()
-4.  RRM::Shutdown()                    — QueueWaitAll, destroy upload/transfer pools, free global buffers
-5.  AssetManager::Shutdown()
-6.  AppRenderPipeline::Shutdown()      — GraphicRenderer::Deinitialize() → RenderGraph::Dispose()
-                                       — ImGUIRenderer::Deinitialize()   → RenderGraph::Dispose() + UIPass->Dispose()
-7.  VFS::Shutdown()
-8.  VulkanDevice::Deinitialize()       — QueueWaitAll, first PendingFree drain,
-                                         SwapchainPtr->Dispose() (semaphores/fences),
-                                         CommandBufferMgr::Deinitialize() (command pools),
-                                         second PendingFree drain
-9.  Window::Deinitialize()
-10. VulkanDevice::Dispose()            — final PendingFree drain, GpuMem::Shutdown(), vkDestroyDevice
+    T1 --> T2 --> T3 --> T4 --> T5 --> T6 --> T7 --> T8 --> T9 --> T10
 ```
 
 ### Arena-allocation rule for Vulkan objects
 
-All rendering objects (`CommandPool`, `Semaphore`, `Fence`, `FramebufferVNext`, `GraphicPipeline`, etc.) are arena-allocated via `ZPushStructCtorArgs`. Arena release frees raw memory pages — **C++ destructors are never called automatically**.
+All rendering objects are arena-allocated. Arena release frees raw memory pages without calling C++ destructors — every subsystem must call destructors **explicitly**.
 
-Every subsystem must therefore call destructors **explicitly** at shutdown for any object that owns a Vulkan handle. The pattern depends on whether the class uses direct or deferred destroy:
-
-| Class | Destroy strategy | Reason |
+| Class | Strategy | Reason |
 |---|---|---|
-| `CommandPool` | Direct — `vkDestroyCommandPool` in `~CommandPool()` | Always freed at GPU-idle points |
-| `Semaphore` / `Fence` | Deferred — `Device->DeferFree()` in destructor | Can be signalled mid-frame; deferred ensures no in-flight use |
-| `FramebufferVNext` | Direct — `vkDestroyFramebuffer` in `Dispose()` | Always called after `QueueWaitAll` or `vkDeviceWaitIdle` |
-| `GraphicPipeline` | Direct — `vkDestroyPipeline[Layout]` in `Dispose()` | Same — only disposed at known GPU-idle points |
+| `CommandPool` | Direct — `vkDestroyCommandPool` in `~CommandPool()` | Always freed at GPU-idle |
+| `Semaphore` / `Fence` | Deferred — `Device->DeferFree()` in destructor | Can be signalled mid-frame |
+| `FramebufferVNext` | Direct — `vkDestroyFramebuffer` in `Dispose()` | Called after `QueueWaitAll` |
+| `GraphicPipeline` | Direct — `vkDestroyPipeline[Layout]` in `Dispose()` | Same |
 
-### DeferredFreeQueue
-
-`VulkanDevice::PendingFree` is a 2048-slot circular buffer. Entries are stamped with `SwapchainPtr->RenderTimelineNextValue` and drained when `completed_value >= entry.TimelineValue`. Two drains happen in `Deinitialize()` — one before and one after `SwapchainPtr->Dispose()` — and a third safety drain fires in `Dispose()` just before `vkDestroyDevice`.
-
-### RenderGraph::Resize framebuffer lifecycle
-
-On window resize, each render graph node's `Framebuffer` is disposed (`node.Framebuffer->Dispose()`) **before** a new `FramebufferVNext` is created and stored. Skipping the dispose would leak one VkFramebuffer per pass per resize.
+See [Memory Management — Arena-Allocated Vulkan Objects](Memory-Management#arena-allocated-vulkan-objects) for the full rules.
 
 ---
 
@@ -332,23 +291,24 @@ On window resize, each render graph node's `Framebuffer` is disposed (`node.Fram
 
 | Issue | Area | Description |
 |---|---|---|
-| [#603](https://github.com/JeanPhilippeKernel/RendererEngine/issues/603) | Rendering | `MaterialId` in `SubMeshAllocation` is populated but the shader does not yet sample the albedo texture; meshes render dark |
 | [#604](https://github.com/JeanPhilippeKernel/RendererEngine/issues/604) | ECS bridge | `ECS::Scene::FillRenderableTransforms` exists but is never called; ECS `TransformComponent` changes do not propagate to `TransformSB` or `MeshInstance::Transform` |
 | [#599](https://github.com/JeanPhilippeKernel/RendererEngine/issues/599) | Importer | Import options (scale, axis, normals) in the importer panel are cosmetic — not passed to `ImportFile` |
 | [#600](https://github.com/JeanPhilippeKernel/RendererEngine/issues/600) | Importer | `GltfImporter`: `sources::URI` embedded textures silently skipped |
 | [#601](https://github.com/JeanPhilippeKernel/RendererEngine/issues/601) | Importer | `ImportProgressCallback` never called; progress bar stays at 0% |
-| [#606](https://github.com/JeanPhilippeKernel/RendererEngine/issues/606) | ECS | `WorldCommands` passed by reference to parallel-wave systems — non-thread-safe `Array::push()` |
 
 ### Planned but not started
 
 - Draw call sorting by material (reduces descriptor set switches)
-- GPU frustum culling via compute pre-pass (tracked in `draw-call-sorting.md`, `culling-system.md`)
-- Hot-reload geometry swap (`RRM::ScheduleSwap` stub exists, not implemented)
-- Texture batching in `FlushPendingUploads` (mesh uploads are batched; textures still per-upload)
+- GPU frustum culling via compute pre-pass (`draw-call-sorting.md`, `culling-system.md`)
+- Hot-reload geometry swap (`RRM::ScheduleSwap` stub exists)
+- Texture batching in `FlushPendingUploads` (mesh uploads batched; textures still per-upload)
 
 ### Recently fixed
 
 | PR | Area | What was fixed |
 |---|---|---|
-| [#612](https://github.com/JeanPhilippeKernel/RendererEngine/pull/612) | Vulkan shutdown | All `vkDestroyDevice` validation errors eliminated — `CommandPool`, `Semaphore`, `Fence`, `FramebufferVNext`, and `GraphicPipeline` arena-allocated objects now have explicit teardown; `RenderGraph::Resize` framebuffer leak fixed |
+| [#634](https://github.com/JeanPhilippeKernel/RendererEngine/pull/634) | Material/texture | Material texture handles now bound to mesh submeshes at draw time; `IngestMaterial` self-heals missing texture handles via path fallback; `.zmesh` drag-drop loads associated `.zematerial` files |
+| [#633](https://github.com/JeanPhilippeKernel/RendererEngine/pull/633) | Importer | GLB texture extraction fixed: `fastgltf::visitor` + `std::visit` dispatch failure replaced with explicit `std::get_if` chains; texture loop optimized (pre-resolved buffer ptrs, `fopen`/`fwrite`, no heap in hot path) |
+| [#632](https://github.com/JeanPhilippeKernel/RendererEngine/pull/632) | Importer | Dangling path pointers in `AssetImporterUIComponent`; `.zematerial` routing to wrong directory; GltfImporter texture `dest_dir` dropped workspace; codec writes migrated to VFS atomic rename |
+| [#612](https://github.com/JeanPhilippeKernel/RendererEngine/pull/612) | Vulkan shutdown | All `vkDestroyDevice` validation errors eliminated |
 | [#611](https://github.com/JeanPhilippeKernel/RendererEngine/pull/611) | Rendering | SkyboxPass/GridPass geometry migrated into RRM global buffers; mesh upload batching (N submissions → 1); geometry compaction on scene reload |

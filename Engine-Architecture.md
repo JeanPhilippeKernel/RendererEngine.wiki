@@ -2,7 +2,7 @@
 
 Authoritative reference for ZEngine's overall architecture — threads, communication, and how all subsystems fit together. Update it when a significant architectural change lands in `develop`.
 
-See also: [Rendering Domain](Rendering-Domain) · [Memory Management](Memory-Management)
+See also: [Rendering Domain](Rendering-Domain) · [Memory Management](Memory-Management) · [Asset Manager](Asset-Manager)
 
 ---
 
@@ -23,25 +23,17 @@ See also: [Rendering Domain](Rendering-Domain) · [Memory Management](Memory-Man
 
 ## Big Picture
 
-```
-┌───────────────────────────────────────────────────────────────────┐
-│                           Process                                 │
-│                                                                   │
-│  ┌──────────────────────┐  mailbox  ┌─────────────────────────┐  │
-│  │     Main Thread      │ ────────► │     Render Thread       │  │
-│  │                      │           │                         │  │
-│  │  ECS simulation      │           │  RRM::BeginFrame        │  │
-│  │  Input / VFS tick    │           │  RenderGraph::Execute   │  │
-│  │  ImportCoordinator   │           │  Swapchain present      │  │
-│  │  App::Update / UI    │           │  RRM::EndFrame          │  │
-│  └──────────┬───────────┘           └─────────────────────────┘  │
-│             │ Post()                                               │
-│             ▼                                                      │
-│  MainThreadScheduler ◄── ThreadPool workers (import, audio…)      │
-│                                                                    │
-│  ThreadPool workers ─────────────────────────────────────────────► │
-│    GltfImporter, AssimpImporter, ImportCoordinator jobs            │
-└───────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TD
+    main["Main Thread\nECS simulation\nInput / VFS tick\nImportCoordinator\nApp::Update / UI"]
+    render["Render Thread\nRRM::BeginFrame\nRenderGraph::Execute\nSwapchain present\nRRM::EndFrame"]
+    scheduler["MainThreadScheduler\n512 MPSC slots"]
+    pool["ThreadPool workers\nGltfImporter\nAssimpImporter\nImportCoordinator jobs"]
+
+    main -->|"mailbox write (lock-free)"| render
+    pool -->|"Post(ctx, fn)"| scheduler
+    scheduler -->|"Drain() — step 9 each frame"| main
+    pool -->|"IngestMesh / IngestTextures"| main
 ```
 
 **Key design rules:**
@@ -126,7 +118,7 @@ loop (until s_request_terminate):
 
   5. RenderGraph::Execute
        DepthPrePass  → DrawIndirect   (all scene meshes, depth only)
-       SkyboxPass    → DrawIndexed    (builtin cube — disabled if no env map)
+       SkyboxPass    → DrawIndexed    (builtin cube)
        GridPass      → DrawIndexed    (builtin quad + push constants)
        GbufferPass   → DrawIndirect   (all scene meshes, full G-buffer)
        LightingPass  → Draw(3)        (full-screen deferred lighting triangle)
@@ -148,51 +140,66 @@ Three distinct channels, each with a different mechanism.
 
 ### 1. Main → Render: Lock-free mailbox
 
-```
-Main thread                              Render thread
-─────────────────────────────────────   ───────────────────────────────────
-PrepareScene(r_payload)
-OnRenderUI(r_payload)
-MailBoxBufferHead.store(next, release) ─► tail = MailBoxBufferHead.load(acquire)
-                                         if head != tail: consume payload
+```mermaid
+sequenceDiagram
+    participant Main as Main Thread
+    participant Ring as RenderPayload[3] ring buffer
+    participant Render as Render Thread
+
+    Main->>Ring: PrepareScene + OnRenderUI → RenderPayload[next]
+    Main->>Ring: MailBoxBufferHead.store(next, release)
+    Render->>Ring: tail = MailBoxBufferHead.load(acquire)
+    alt head != tail
+        Render->>Ring: consume payload[tail]
+    else head == tail
+        Render->>Render: re-use last payload (drop frame)
+    end
 ```
 
-`MailBoxBufferHead` is a `PaddedAtomic<uint32_t>` index into a 3-slot ring buffer. Main writes with `store(release)`; render reads with `load(acquire)`. If head == tail the render thread re-uses the last payload (drops frame). No mutex, no blocking.
+`MailBoxBufferHead` is a `PaddedAtomic<uint32_t>` index into a 3-slot ring. No mutex, no blocking.
 
 ### 2. Background → Main: MainThreadScheduler
 
+```mermaid
+sequenceDiagram
+    participant Worker as ThreadPool Worker
+    participant MTS as MainThreadScheduler
+    participant Main as Main Thread (step 9)
+
+    Worker->>MTS: Post(ctx, fn) — fetch_add claims slot
+    Worker->>MTS: write ctx + fn
+    Worker->>MTS: ready[slot].store(true, release)
+    Main->>MTS: Drain() — exchange write_cursor to 0
+    loop for each claimed slot
+        Main->>MTS: spin on ready[i].load(acquire)
+        Main->>Main: fn(ctx)
+        Main->>MTS: ready[i].store(false)
+    end
 ```
-ThreadPool worker (any thread):         Main thread (step 9 each frame):
-  MainThreadScheduler::Post(ctx, fn)    MainThreadScheduler::Drain()
-  ──── lock-free MPSC slot-claim ────►  execute all committed tasks sequentially
-```
 
-Lock-free MPSC: `PaddedAtomic<uint32_t>` write cursor claims a slot via `fetch_add`; data is written; per-slot `PaddedAtomic<bool> ready` published with `release` ordering. Drain atomically swaps the cursor to 0 and spins (acquire) on each slot's ready flag — terminates immediately in practice since producers complete before the next frame boundary.
+512 arena-allocated slots, lock-free MPSC, no heap, C-style `Post(void* ctx, void (*fn)(void*))`.
 
-512 arena-allocated slots, no heap, no `std::mutex`, C-style `Post(void* ctx, void (*fn)(void*))`.
-
-**Current users:**
-- `AssetImporterUIComponent` — posts `TriggerScan()` after import completes or fails
-
-**Pattern for new callers:**
-```cpp
-MainThreadScheduler::Post(this, [](void* ctx) {
-    static_cast<MyComponent*>(ctx)->OnWorkDone();
-});
-```
+**Current users:** `AssetImporterUIComponent` — posts `TriggerScan()` after import completes or fails.
 
 ### 3. Asset thread → Render thread: RRM pending queue
 
-```
-Asset thread:                            Render thread (BeginFrame):
-  AssetManager::IngestMesh(mesh)
-  AssetRegistry::SetState(Loaded)
-  → RRM::OnAssetReady callback
-  → m_pending.push  (m_pending_mutex) ─► FlushPendingUploads drains m_pending[]
-                                         → DoUploadMesh → GPU copy via m_upload_cmd
+```mermaid
+sequenceDiagram
+    participant Asset as Asset Thread
+    participant AM as AssetManager
+    participant RRM as RenderResourceManager
+    participant GPU as GPU
+
+    Asset->>AM: IngestMesh(mesh, hier)
+    AM->>AM: AssetRegistry::SetState(Loaded)
+    AM->>RRM: OnAssetReady callback
+    RRM->>RRM: m_pending.push (m_pending_mutex)
+    Note over RRM: Next BeginFrame on render thread
+    RRM->>RRM: FlushPendingUploads — drain m_pending[]
+    RRM->>GPU: DoUploadMesh → vkCmdCopyBuffer
 ```
 
-`m_pending[MAX_PENDING=256]` is a fixed array protected by `m_pending_mutex`. Asset threads write; the render thread drains each `BeginFrame`. All Vulkan work stays on the render thread.
+`m_pending[MAX_PENDING=256]` is a fixed array protected by `m_pending_mutex`. All Vulkan work stays on the render thread.
 
 ---
 
@@ -209,90 +216,61 @@ Two-tier object model — see `actor-ecs-architecture.md` for full detail:
 
 Both tiers share the same `ComponentStorage<T>` sparse-set arrays. `Scene::ForEach<Ts...>()` visits all alive entities regardless of tier.
 
-**Simulation order each fixed step (step 6 of main loop):**
-```
-WorldTick::Tick            — systems run in DAG-ordered waves; parallel waves use staging buffers
-WorldCommands::Flush       — deferred spawn/destroy/add-component applied atomically
-ActorManager::Tick(dt)     — Actor::OnTick() on all live actors
-Scene::SnapshotTransforms  — PreviousPosition ← Position (for interpolation)
-```
-
 ### WorldTick — System Scheduler
 
-`WorldTick` builds a DAG from registered systems and runs them in topological wave order. Systems in the same wave have no component conflicts (verified at `Commit()`) and run in parallel on the ThreadPool.
+`WorldTick` builds a DAG from registered systems and runs them in topological wave order.
 
+```mermaid
+flowchart LR
+    R["Register systems\nat startup"]
+    C["Commit()\nbuild DAG\nassign waves"]
+    W0["Wave 0 — single\nPhysicsSystem\ninline on main thread"]
+    W1["Wave 1 — parallel\nRenderCullSystem\nAudioSystem\nThreadPool workers"]
+    W2["Wave 2 — single\nParticleSpawnSystem\ninline on main thread"]
+    Flush["WorldCommands::Flush\napply deferred mutations"]
+
+    R --> C --> W0 --> W1 --> W2 --> Flush
 ```
-Wave 0:  PhysicsSystem                    ← single → inline on main thread
-Wave 1:  RenderCullSystem, AudioSystem    ← parallel → ThreadPool workers
-Wave 2:  ParticleSpawnSystem              ← single → inline on main thread
-```
-
-**Registration:**
-```cpp
-SystemID phys = tick.RegisterSystem(PhysicsSystem, {
-    .ReadMask     = MaskBit(ComponentTypeOf<RigidBodyComponent>()),
-    .WriteMask    = MaskBit(ComponentTypeOf<TransformComponent>()),
-    .UsesCommands = false,
-});
-```
-
-`UsesCommands = true` marks systems that call `WorldCommands` — documentation only; staging buffers are assigned unconditionally in parallel waves.
-
-See `system-scheduler.md` for the full DAG construction and wave execution design.
 
 ### WorldCommands — Deferred Mutations
 
-Calling `scene.AddComponent()` or `scene.DestroyEntity()` directly from a system is unsafe — it mutates storage arrays while other workers may be iterating them. `WorldCommands` defers all structural mutations to after the wave completes.
+Calling `scene.AddComponent()` from inside a parallel-wave system would race with other workers. `WorldCommands` defers all structural mutations to after the wave barrier.
 
-**Thread safety in parallel waves (fixed in [#606](https://github.com/JeanPhilippeKernel/RendererEngine/issues/606)):**
+```mermaid
+flowchart TD
+    PW["Parallel wave execution"]
+    S0["worker 0\nstaging[0].SpawnEntity(...)"]
+    S1["worker 1\nstaging[1].AddComponent(...)"]
+    B["barrier — all workers done"]
+    M0["main: commands.Merge(staging[0])\nfix up SpawnCallbackIndex offsets"]
+    M1["main: commands.Merge(staging[1])"]
+    F["WorldCommands::Flush → apply to scene"]
 
-`WorldCommands` is not thread-safe. In a parallel wave, each system receives its own private staging `WorldCommands` rather than the shared one. After the wave barrier, the main thread merges all staging buffers into the authoritative buffer in submission order via `WorldCommands::Merge()`. `SpawnCallbackIndex` values are offset-corrected on merge.
-
-```
-Parallel wave execution:
-  worker 0 → staging[0].SpawnEntity(...)    ← private, no contention
-  worker 1 → staging[1].AddComponent(...)   ← private, no contention
-  barrier
-  main: commands.Merge(staging[0])
-        commands.Merge(staging[1])
-
-Single-system wave:
-  inline: fn(scene, dt, commands)           ← shared buffer, zero overhead
+    PW --> S0 & S1 --> B --> M0 --> M1 --> F
 ```
 
-Staging buffers are pre-allocated at `Commit()` (one per system, arena-backed) and reused every frame via `Clear()` — no heap allocation after the first exercised frame.
-
-### Actor system and WorldCommands
-
-`Actor::OnTick()` runs **after** `WorldCommands::Flush` so Actors always see the post-flush entity state. Actors may call `ActorManager::Create<T>()` and `ActorManager::Destroy()` directly from `OnTick()` — these are safe because they execute on the main thread after all ECS wave activity has completed.
-
-**Not yet wired (issue [#604](https://github.com/JeanPhilippeKernel/RendererEngine/issues/604)):**
-`Scene::FillRenderableTransforms()` is implemented but never called — ECS transforms do not flow to the GPU `TransformSB`. The renderer currently reads transforms from `RenderScene::MeshInstance[]`.
+Staging buffers are pre-allocated at `Commit()` (one per system, arena-backed) and reused every frame via `Clear()` — no heap after the first exercised frame.
 
 ---
 
 ## Asset Pipeline
 
-```
-Source file (.glb / .fbx / .png / .hdr)
-    │
-    ▼  ImportCoordinator::Tick() → ThreadPool worker
-GltfImporter / AssimpImporter / EnvironmentMapImporter
-    Cook → .zemesh + .zematerial (JSON) + Assets/Textures/…
-    No Vulkan, pure CPU / file I/O
-    │
-    ▼  AssetManager::IngestMesh / IngestTextures
-    CPU-side: copy to arena arrays, register in AssetRegistry
-    SetState(Loaded) → RRM::OnAssetReady → m_pending.push
-    │
-    ▼  (next RRM::BeginFrame on render thread)
-FlushPendingUploads → BatchUpload → GPU global VB/IB
-    │
-    ▼  AppRenderPipeline::Tick (when InstancesDirty)
-GetMeshOffsets → SubMeshAllocation → DrawIndirect
+```mermaid
+flowchart TD
+    src["Source file\n.glb / .fbx / .png / .hdr"]
+    importer["GltfImporter / AssimpImporter\n(ThreadPool worker via ImportCoordinator)"]
+    cooked["Cooked artifacts\n.zemesh · .zematerial · Assets/Textures/…"]
+    ingest["AssetManager::IngestMesh\nAssetManager::IngestTextures\nAssetManager::IngestMaterial"]
+    registry["AssetRegistry::SetState(Loaded)\n→ RRM::OnAssetReady → m_pending.push"]
+    rrm["RRM::FlushPendingUploads\n(render thread, next BeginFrame)"]
+    gpu["GPU global VB/IB\nTextureArray (bindless)"]
+    pipeline["AppRenderPipeline::Tick\n(when InstancesDirty)\nSubMeshAllocation + DrawIndirect"]
+
+    src --> importer --> cooked --> ingest --> registry --> rrm --> gpu --> pipeline
 ```
 
-On scene reload: `EditorScene::ExtractAsync` calls `RRM::ResetGeometryBuffers()` (atomic flag) before ingestion; the render thread resets global buffer cursors to 0 so the new scene's geometry starts fresh. See [Rendering Domain — Global Geometry Buffers](Rendering-Domain#global-geometry-buffers).
+On scene reload: `EditorScene::ExtractAsync` calls `RRM::ResetGeometryBuffers()` before ingestion;
+the render thread resets global buffer cursors to 0 so new geometry starts fresh.
 
 ---
 
@@ -300,28 +278,36 @@ On scene reload: `EditorScene::ExtractAsync` calls `RRM::ResetGeometryBuffers()`
 
 **Files:** `ZEngine/ZEngine/Core/VFS/`
 
-All engine and project assets are accessed through VFS paths regardless of physical location.
+```mermaid
+graph TD
+    ctx["VFSContext"]
+    m1["Mount /ZodiacEngine\n→ VFSDiskBackend\n→ cwd/ZodiacEngine/\npriority = -1"]
+    m2["Mount /\n→ VFSDiskBackend\n→ project root\npriority = 0"]
+    path["VFSPath\nnormalized, immutable\nno-alloc value type"]
+    scanner["VFSScanner\nasync directory walker\npopulates content browser cache"]
+    watcher["VFSFileWatcher\nFSEvents / inotify / RDCW\ndebounced via VFSContext::Tick()"]
+    meta["MetaFileIO\n.meta sidecars\nuuid · source path · artifact path"]
+    reg["AssetRegistry\nuuid → SlotHandle + state\ntriggers RRM::OnAssetReady on Loaded"]
 
+    ctx --> m1 & m2
+    ctx --> scanner & watcher & meta & reg
+    ctx --> path
 ```
-VFSContext
-├── Mount("/ZodiacEngine", VFSDiskBackend → cwd/ZodiacEngine/)  priority=-1
-└── Mount("/",             VFSDiskBackend → project root)        priority=0
-```
-
-| Component | Purpose |
-|---|---|
-| `VFSPath` | Normalized, immutable, no-alloc path value type (`/`-separated) |
-| `VFSScanner` | Async directory walker; populates content browser cache |
-| `VFSFileWatcher` | Debounced platform watcher (FSEvents / inotify / RDCW); fired via `VFSContext::Tick()` on the main thread |
-| `MetaFileIO` | Reads/writes `.meta` sidecars (stable UUID, source path, artifact path) |
-| `AssetRegistry` | UUID-indexed store; triggers `RRM::OnAssetReady` on `Loaded` state |
 
 **FileWatcher → hot-reload flow:**
-```
-VFSFileWatcher → debounce → VFSContext::Tick() (main thread)
-  → AssetRegistry::SetStale(uuid)
-  → ImportCoordinator::Enqueue(path, Immediate)
-  → ImportCoordinator::Tick() dispatches reimport job to ThreadPool
+
+```mermaid
+sequenceDiagram
+    participant FW as VFSFileWatcher
+    participant CTX as VFSContext::Tick (main thread)
+    participant AR as AssetRegistry
+    participant IC as ImportCoordinator
+    participant TP as ThreadPool
+
+    FW->>CTX: debounced change event
+    CTX->>AR: SetStale(uuid)
+    CTX->>IC: Enqueue(path, Immediate)
+    IC->>TP: dispatch reimport job (next Tick)
 ```
 
 ---
@@ -330,22 +316,28 @@ VFSFileWatcher → debounce → VFSContext::Tick() (main thread)
 
 `Engine::Initialize()` — `ZEngine/ZEngine/Engine.cpp`
 
-```
- 1. Validate preconditions   (MemoryManager, Logger, ThreadPool — caller responsibility)
- 2. Arena-allocate EngineContext
- 3. GameWindow::Initialize   (GLFW + Vulkan surface + VkInstance + VkDevice)
- 4. VulkanDevice::Initialize (queues, command pools, VMA allocator, bindless descriptor sets)
- 5. VFSContext::Initialize   (mount table, VFSDiskBackend for engine assets)
- 6. AssetManager::Initialize (UUID map, registry, 78 MB sub-arena)
- 7. InputManager::Initialize
- 8. ECS: Scene, ActorManager, WorldCommands, WorldTick::Initialize
- 9. ImportCoordinator::Initialize + register importers (Gltf, Assimp, EnvMap)
-10. RenderResourceManager::Initialize  (global VB/IB, texture timelines, upload pool)
-11. AssetManager::InitFallbackTexture  (hot-pink 4×4 PNG — requires RRM live)
-12. VFSContext::InitWatcher            (FSEvents/inotify/RDCW)
-13. GLFW scroll callback
-14. MainThreadScheduler::Initialize   (512 MPSC slots from MainArena)
-15. g_app->CurrentWindow = window
+```mermaid
+sequenceDiagram
+    participant EP as EntryPoint
+    participant Win as GameWindow
+    participant Dev as VulkanDevice
+    participant VFS as VFSContext
+    participant AM as AssetManager
+    participant ECS as ECS (Scene · ActorManager · WorldTick)
+    participant IC as ImportCoordinator
+    participant RRM as RenderResourceManager
+    participant MTS as MainThreadScheduler
+
+    EP->>Win: Initialize (GLFW + VkInstance + surface)
+    Win->>Dev: Initialize (queues, VMA, bindless descriptors)
+    Dev->>VFS: Initialize (mount table, disk backend)
+    VFS->>AM: Initialize (UUID map, registry, 512 MB sub-arena)
+    AM->>ECS: Initialize (Scene, ActorManager, WorldCommands, WorldTick)
+    ECS->>IC: Initialize + register importers (Gltf, Assimp, EnvMap)
+    IC->>RRM: Initialize (global VB/IB, texture timelines, upload pool)
+    RRM->>AM: InitFallbackTexture (hot-pink 4×4 — requires RRM live)
+    AM->>VFS: InitWatcher (FSEvents / inotify / RDCW)
+    VFS->>MTS: Initialize (512 MPSC slots from MainArena)
 ```
 
 Hard dependencies: Device before VFS (surface), RRM before fallback texture, watcher after working directory.
@@ -354,19 +346,21 @@ Hard dependencies: Device before VFS (surface), RRM before fallback texture, wat
 
 ## Shutdown Order
 
-```
- 1. s_request_terminate = true           Signal render loop to exit
- 2. g_render_thread.join()              Wait for render thread — NO GPU work after this
- 3. MainThreadScheduler::Shutdown()     Discard any pending main-thread tasks
- 4. ECS::ActorManager::Shutdown()
- 5. ECS::Scene::Shutdown()
- 6. RRM::Shutdown()                     QueueWaitAll, destroy upload pools, free buffers
- 7. AssetManager::Shutdown()
- 8. AppRenderPipeline::Shutdown()       RenderGraph::Dispose (pipelines, framebuffers)
- 9. VFS::Shutdown()
-10. VulkanDevice::Deinitialize()        Drain deferred-free queue, destroy Vulkan objects
-11. Window::Deinitialize()
-12. VulkanDevice::Dispose()            Final PendingFree drain, GpuMem shutdown, vkDestroyDevice
+```mermaid
+flowchart TD
+    T["s_request_terminate = true"]
+    RT["Join render thread\nNO GPU work after this"]
+    MTS["MainThreadScheduler::Shutdown\ndiscard pending tasks"]
+    ECS["ECS::ActorManager::Shutdown\nECS::Scene::Shutdown"]
+    RRM["RRM::Shutdown\nQueueWaitAll · destroy upload pools · free global buffers"]
+    AM["AssetManager::Shutdown"]
+    ARP["AppRenderPipeline::Shutdown\nRenderGraph::Dispose (pipelines, framebuffers)\nImGuiRenderer::Deinitialize"]
+    VFS["VFS::Shutdown"]
+    DEV1["VulkanDevice::Deinitialize\nQueueWaitAll · first PendingFree drain\nSwapchainPtr→Dispose · CommandBufferMgr::Deinit\nsecond PendingFree drain"]
+    WIN["Window::Deinitialize"]
+    DEV2["VulkanDevice::Dispose\nfinal PendingFree drain\nGpuMem::Shutdown · vkDestroyDevice"]
+
+    T --> RT --> MTS --> ECS --> RRM --> AM --> ARP --> VFS --> DEV1 --> WIN --> DEV2
 ```
 
 See [Rendering Domain — Shutdown](Rendering-Domain#shutdown-and-teardown) for the Vulkan object destruction rules.
