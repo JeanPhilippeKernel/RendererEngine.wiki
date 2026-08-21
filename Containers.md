@@ -12,6 +12,7 @@ See also: [Memory Management](Memory-Management) · [Engine Architecture](Engine
 - [Array](#arrayt)
 - [UnorderedHashMap](#unorderedhashmapk-v)
 - [HashMap (ordered)](#hashmapk-v)
+- [UnorderedHashSet / HashSet](#unorderedhashset--hashset)
 - [String / StringView](#string--stringview)
 - [Common Pitfalls](#common-pitfalls)
 
@@ -24,6 +25,8 @@ See also: [Memory Management](Memory-Management) · [Engine Architecture](Engine
 | `Array<T>` | `Core/Containers/Array.h` | Contiguous growable buffer; move-only |
 | `UnorderedHashMap<K, V>` | `Core/Containers/UnorderedHashMap.h` | Open-addressing hash map; no ordering guarantee |
 | `HashMap<K, V>` | `Core/Containers/HashMap.h` | Open-addressing hash map; insertion order preserved |
+| `UnorderedHashSet<K>` | `Core/Containers/UnorderedHashSet.h` | Set backed by `UnorderedHashMap<K, bool>`; no ordering guarantee |
+| `HashSet<K>` | `Core/Containers/HashSet.h` | Set backed by `HashMap<K, bool>`; insertion order preserved |
 | `String` | `Core/Containers/Strings.h` | Arena-backed null-terminated string |
 | `StringView` | `Core/Containers/Strings.h` | Non-owning view over a `String` or C string |
 
@@ -168,6 +171,36 @@ map.insert(25, 250);       // appended at tail — order: 10, 20, 30, 25
 `HashMap` uses a **per-slot default construction loop** rather than `memset(0)` because the
 linked-list sentinels `prev` and `next` must be `size_type(-1)`, not zero. This means `HashMap::init`
 is slightly slower than `UnorderedHashMap::init` for large capacities.
+
+---
+
+## UnorderedHashSet / HashSet
+
+Both set types are thin wrappers over their corresponding map types, storing `bool` as the value.
+All capacity rules, the power-of-2 rounding, the load guard, and the key-type handling are
+**identical** to the underlying map — refer to the sections above.
+
+```cpp
+UnorderedHashSet<int> uset;
+uset.init(&arena, count * 2);   // same 2× sizing rule as the map
+uset.insert(42);
+uset.contains(42);              // true
+uset.remove(42);
+for (const int& k : uset) { /* unordered */ }
+```
+
+```cpp
+HashSet<int> oset;
+oset.init(&arena, count * 2);
+oset.insert(30); oset.insert(10); oset.insert(20);
+for (const int& k : oset) { /* 30, 10, 20 — insertion order */ }
+oset.sort_keys();
+for (const int& k : oset) { /* 10, 20, 30 */ }
+```
+
+Because `capacity()` delegates to the underlying map, it returns the power-of-2 rounded value —
+not the raw number passed to `init`. Use `EXPECT_GE(set.capacity(), n)` in tests rather than
+equality.
 
 ---
 
