@@ -207,49 +207,213 @@ sequenceDiagram
 
 **Files:** `ZEngine/ZEngine/ECS/`
 
-Two-tier object model — see `actor-ecs-architecture.md` for full detail:
-
-| Tier | Type | Used for |
-|---|---|---|
-| 1 | `Actor` — C++ object with vtable, owns an `EntityID` | Player, camera, lights |
-| 2 | Raw `EntityID` — data only, no object | Foliage, particles, projectiles |
-
-Both tiers share the same `ComponentStorage<T>` sparse-set arrays. `Scene::ForEach<Ts...>()` visits all alive entities regardless of tier.
-
-### WorldTick — System Scheduler
-
-`WorldTick` builds a DAG from registered systems and runs them in topological wave order.
-
-```mermaid
-flowchart LR
-    R["Register systems\nat startup"]
-    C["Commit()\nbuild DAG\nassign waves"]
-    W0["Wave 0 — single\nPhysicsSystem\ninline on main thread"]
-    W1["Wave 1 — parallel\nRenderCullSystem\nAudioSystem\nThreadPool workers"]
-    W2["Wave 2 — single\nParticleSpawnSystem\ninline on main thread"]
-    Flush["WorldCommands::Flush\napply deferred mutations"]
-
-    R --> C --> W0 --> W1 --> W2 --> Flush
-```
-
-### WorldCommands — Deferred Mutations
-
-Calling `scene.AddComponent()` from inside a parallel-wave system would race with other workers. `WorldCommands` defers all structural mutations to after the wave barrier.
+### Two-tier object model
 
 ```mermaid
 flowchart TD
-    PW["Parallel wave execution"]
-    S0["worker 0\nstaging[0].SpawnEntity(...)"]
-    S1["worker 1\nstaging[1].AddComponent(...)"]
-    B["barrier — all workers done"]
-    M0["main: commands.Merge(staging[0])\nfix up SpawnCallbackIndex offsets"]
-    M1["main: commands.Merge(staging[1])"]
-    F["WorldCommands::Flush → apply to scene"]
+    AM["ActorManager\nMAX_ACTORS = 1024\narena-backed HandleManager"]
+    A["Actor (Tier 1)\nC++ object with vtable\nOwns EntityID\nOnCreate / OnTick / OnDestroy"]
+    EID["EntityID\nindex (uint32) + generation (uint32)\nIsValid() = generation != 0"]
+    SC["Scene\nEntityRegistry (MAX 65536)\nUnorderedHashMap<ComponentTypeID, IComponentStorage*>"]
+    CS["ComponentStorage<T>\nsparse-set\nm_sparse[] + m_dense[] + m_dense_ids[]"]
+    WT["WorldTick\nDAG scheduler\nMAX_SYSTEMS = 64"]
+    WC["WorldCommands\ndeferred mutations\ninitial cap 256 commands"]
 
-    PW --> S0 & S1 --> B --> M0 --> M1 --> F
+    AM -->|"Create<T>() allocates Actor\nassigns EntityID"| A
+    A -->|"owns"| EID
+    EID -->|"indexes"| SC
+    SC -->|"stores components in"| CS
+    WT -->|"drives"| SC
+    WT -->|"writes deferred mutations to"| WC
+    WC -->|"Flush() applies to"| SC
 ```
 
-Staging buffers are pre-allocated at `Commit()` (one per system, arena-backed) and reused every frame via `Clear()` — no heap after the first exercised frame.
+| Tier | Type | Used for | Limit |
+|---|---|---|---|
+| 1 | `Actor` — C++ object with vtable, owns an `EntityID` | Player, camera, lights, scripted objects | 1 024 |
+| 2 | Raw `EntityID` — data only, no vtable | Foliage, particles, projectiles, bulk objects | 65 536 |
+
+Both tiers share the same `ComponentStorage<T>` sparse-set arrays. `Scene::ForEach<Ts...>()` and `Query<Ts...>` visit all alive entities regardless of tier.
+
+---
+
+### Components
+
+All components live in `ECS/Components/`, namespace `ZEngine::ECS::Components`. A `ComponentTypeID` (`uint32_t`) is assigned lazily at the first call to `ComponentTypeOf<T>()` via an atomic counter. Up to 64 component types are supported (one bit per type in the 64-bit `ArchetypeMask`).
+
+| Component | Key fields | Notes |
+|---|---|---|
+| `TransformComponent` | `Position`, `Rotation`, `Scale`, `PreviousPosition` (all `Vec3f`) | Fits one cache line (`sizeof ≤ 64`). `PreviousPosition` used for fixed-timestep interpolation. Distinct from `Rendering::Components::TransformComponent`. |
+| `MeshComponent` | `uuids::uuid MeshUUID`, `uint32_t RenderInstanceId` | `RenderInstanceId = UINT32_MAX` = not yet registered in `RenderScene`. The bridge to update this is not yet implemented (see ECS → Render gap below). |
+| `CameraComponent` | `FovY`, `Near`, `Far`, `AspectRatio`, `bool IsMain` | Exactly one entity should have `IsMain = true`. |
+| `LightComponent` | `Type` (Directional/Point/Spot), `Intensity`, `Range`, `SpotAngle`, `Color[3]` | Range and SpotAngle unused for Directional lights. |
+| `MaterialComponent` | `uuids::uuid MaterialUUID` | Per-instance material override. Absent = use mesh's baked material UUIDs. |
+| `NameComponent` | `char Value[128]` | Display name for Outliner and debug. |
+| `RigidBodyComponent` | `MotionType` (Static/Kinematic/Dynamic), `Mass`, `Friction`, `Restitution`, `uint32_t BodyID` | `BodyID = UINT32_MAX` = inactive. Physics integration (Jolt) planned Sprint 6. |
+| `UUIDComponent` | `uuids::uuid Value` | Stable cross-session identity for scene serialization. |
+
+---
+
+### Scene
+
+`Scene` owns the entity registry and all component storages. All arena allocations go through the `ArenaAllocator*` provided at `Initialize`.
+
+```cpp
+// Entity lifecycle
+EntityID CreateEntity();
+void     DestroyEntity(EntityID id);   // removes from all storages
+bool     IsAlive(EntityID id) const;
+
+// Component access (all template, O(1) via sparse-set)
+template<T> void  AddComponent(EntityID id, T component);
+template<T> T*    GetComponent(EntityID id);
+template<T> bool  HasComponent(EntityID id) const;
+template<T> void  RemoveComponent(EntityID id);
+
+// Query — visits all alive entities that have all Ts
+template<typename... Ts, typename Fn>
+void ForEach(Fn&& fn);   // Fn signature: void(EntityID, Ts&...)
+
+// Fixed-timestep interpolation support
+void SnapshotTransforms();                              // PreviousPosition ← Position
+void FillRenderableTransforms(float alpha,             // lerp Position by alpha
+    Array<RenderableTransform>& out);
+```
+
+**`ForEach` iteration model:** iterates entity slots in the `EntityRegistry`, checks the `ArchetypeMask` against `(ComponentTypeOf<T1> | ComponentTypeOf<T2> | ...)`, and skips non-matching entities. Does not iterate component dense arrays directly. `Query<Ts...>` is a thin wrapper that pre-computes the mask at construction.
+
+---
+
+### Actor
+
+`Actor` is the Tier-1 entity class. It cannot be instantiated directly — only via `ActorManager::Create<T>()`.
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant AM as ActorManager
+    participant Scene
+
+    App->>AM: Create<PlayerActor>()
+    AM->>Scene: CreateEntity() → EntityID
+    AM->>AM: arena-alloc PlayerActor, assign EntityID + Scene*
+    AM->>App: actor->OnCreate()   ← override to AddComponent()
+    AM-->>App: ActorHandle
+
+    App->>AM: Destroy(handle)
+    AM->>App: actor->OnDestroy()  ← override to clean up
+    AM->>Scene: DestroyEntity(id)
+    AM->>AM: explicit destructor, remove handle
+```
+
+**Virtual interface:**
+```cpp
+virtual void OnCreate()       {}   // called once after entity assigned; add components here
+virtual void OnDestroy()      {}   // called before entity destroyed
+virtual void OnTick(float dt) {}   // called every frame by ActorManager::Tick()
+```
+
+**Component helpers (inline on the Actor base):**
+```cpp
+template<T> void AddComponent(T c);
+template<T> T*   GetComponent();
+template<T> bool HasComponent() const;
+template<T> void RemoveComponent();
+```
+
+No default components are attached by the base class. A typical `OnCreate()` override looks like:
+```cpp
+void PlayerActor::OnCreate() {
+    AddComponent(TransformComponent{});
+    AddComponent(MeshComponent{ .MeshUUID = uuid });
+    AddComponent(NameComponent{ .Value = "Player" });
+}
+```
+
+---
+
+### WorldTick — System Scheduler
+
+`WorldTick` builds a dependency DAG from registered systems (`SystemFn = void(*)(Scene&, float, WorldCommands&)`) and executes them in topological wave order. It ships no built-in systems — application code registers all systems.
+
+```mermaid
+flowchart TD
+    R["RegisterSystem(fn, deps)\ndeps: ReadMask, WriteMask, UsesCommands"]
+    OB["OrderBefore(a, b)\ndeclare explicit ordering edge\nonly needed when masks conflict"]
+    C["Commit()\nBuildEdges — detect mask conflicts\nTopologicalSort (Kahn)\nAssert: no cycles, no unresolved conflicts\nPre-allocate per-system staging WorldCommands"]
+    W0["Wave — single system\nruns inline on main thread\nwrites to caller's WorldCommands"]
+    W1["Wave — multiple systems\ndispatch to ThreadPool workers\neach writes to its own staging buffer"]
+    B["Barrier\n100-spin yield then cv.wait_for (30s)"]
+    M["Merge staging buffers\n(in wave order)\nfix up SpawnCallbackIndex offsets"]
+    F["WorldCommands::Flush(scene)\napply SpawnEntity / DestroyEntity\nAddComponent / RemoveComponent"]
+
+    R --> OB --> C
+    C --> W0 --> W1 --> B --> M --> F
+    F -->|"next Tick()"| W0
+```
+
+**Conflict rule:** systems A and B conflict if any of these overlap: `A.WriteMask & B.ReadMask`, `A.WriteMask & B.WriteMask`, `A.ReadMask & B.WriteMask`. Conflicting systems must have an explicit `OrderBefore` edge or `Commit()` asserts.
+
+---
+
+### WorldCommands — Deferred Mutations
+
+Structural scene mutations (`AddComponent`, `DestroyEntity`, etc.) cannot happen inside a parallel wave — they would race with other workers reading the same sparse-set arrays. Every mutation is buffered in `WorldCommands` and applied atomically after the wave barrier.
+
+```mermaid
+flowchart TD
+    PW["Parallel wave\nN workers each have own staging[i]"]
+    S0["worker 0\nstaging[0].SpawnEntity(callback)\nstaging[0].AddComponent(id, comp)"]
+    S1["worker 1\nstaging[1].DestroyEntity(id)\nstaging[1].RemoveComponent<T>(id)"]
+    B["Barrier — all workers complete"]
+    M["Main thread: Merge staging[0..N]\nfix SpawnCallbackIndex offsets"]
+    F["WorldCommands::Flush(scene)\napply in command order\nSpawnCallbacks invoked with new EntityID"]
+
+    PW --> S0 & S1 --> B --> M --> F
+```
+
+**Supported command kinds:**
+
+| Command | What it does in `Flush()` |
+|---|---|
+| `SpawnEntity(callback)` | Calls `scene.CreateEntity()`; invokes optional `SpawnCallback(EntityID)` with the new id |
+| `DestroyEntity(id)` | Deduplicates; guards for already-dead entity |
+| `AddComponent<T>(id, T)` | Copies component (≤ 256 bytes) into fixed buffer; calls `scene.AddComponent` |
+| `RemoveComponent<T>(id)` | Stores type-erased apply-fn pointer; calls `scene.RemoveComponent<T>` |
+
+Staging buffers are pre-allocated at `Commit()` (arena-backed, initial cap 256 commands per system) and reused every frame via `Clear()` — no heap after the first exercised frame.
+
+---
+
+### ECS → Render Bridge (gap — issue #604)
+
+The connection between ECS state and the render pipeline is **partially implemented but not wired**.
+
+```mermaid
+flowchart LR
+    TC["TransformComponent\n(ECS)"]
+    MC["MeshComponent\nRenderInstanceId = UINT32_MAX"]
+    FRT["Scene::FillRenderableTransforms(alpha)\n→ Array<RenderableTransform>"]
+    RS["RenderScene::MeshInstance[]\nId, MeshUUID, Transform, Name"]
+    DP["DrawScene → DrawIndirect"]
+
+    TC -->|"exists"| FRT
+    MC -.->|"RenderInstanceId never set\nno bridge system"| RS
+    FRT -.->|"output never consumed\nno system reads it"| RS
+    RS --> DP
+```
+
+**What exists:**
+- `Scene::FillRenderableTransforms(float alpha, Array<RenderableTransform>& out)` — lerps between `PreviousPosition` and `Position` for all entities with `TransformComponent`. The function is fully implemented.
+- `MeshComponent::RenderInstanceId` — the intended hook for linking an ECS entity to a `RenderScene::MeshInstance`.
+- `RenderScene::SetInstanceTransform(uint32_t id, Mat4f)` — the receiving API on the render side.
+
+**What is missing:**
+- No ECS system that reads `MeshComponent` + `TransformComponent` and calls `RenderScene::SetInstanceTransform`.
+- `MeshComponent::RenderInstanceId` is always `UINT32_MAX`; nothing ever calls `RenderScene::AddMeshInstance` and writes the result back.
+- `FillRenderableTransforms` output is never consumed.
+
+Until the bridge is wired, mesh transforms in the scene are set manually by editor code via `RenderScene::SetInstanceTransform` when actors are dragged in the viewport.
 
 ---
 
