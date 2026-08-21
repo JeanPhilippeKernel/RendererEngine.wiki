@@ -14,6 +14,8 @@ See also: [Engine Architecture](Engine-Architecture) · [Asset Manager](Asset-Ma
 - [RenderResourceManager (RRM)](#renderresourcemanager-rrm)
 - [Global Geometry Buffers](#global-geometry-buffers)
 - [Render Graph and Passes](#render-graph-and-passes)
+- [G-Buffer Layout](#g-buffer-layout)
+- [LightingPass — Deferred PBR](#lightingpass--deferred-pbr)
 - [Builtin Geometry](#builtin-geometry)
 - [Scene Mesh Pipeline](#scene-mesh-pipeline)
 - [Material and Texture Pipeline](#material-and-texture-pipeline)
@@ -85,12 +87,14 @@ sequenceDiagram
     Render->>Render: Upload TransformSB + DrawDataSB + DrawIndirect[]
 
     Render->>Render: RenderGraph::Execute
-    Note over Render: DepthPrePass → SkyboxPass → GridPass → GbufferPass → LightingPass
+    Note over Render: DepthPrePass → GbufferPass → LightingPass → SkyboxPass → GridPass
 
     Render->>Render: ImGuiRenderer::Render
     Render->>Render: Swapchain::Present
     Render->>Render: RRM::EndFrame — drain DeferredFreeQueue
 ```
+
+SkyboxPass is disabled by default and enabled when the sky configuration loads an HDRI.
 
 ---
 
@@ -176,20 +180,218 @@ Builtin geometry (skybox, grid) is registered at pass `Setup()` before any scene
 
 **Files:** `ZEngine/ZEngine/Rendering/Renderers/RendererPasses.h/.cpp`
 
+### Data model
+
+The graph stores passes and resources in flat arrays indexed by typed handles:
+
+- `Array<RGPass>` — one entry per registered pass
+- `Array<RGResource>` — one entry per declared resource; indexed by `RGResourceHandle` (typed `uint32_t` index + version field)
+
+String-keyed maps are eliminated. All lookups are O(1) array dereferences.
+
+### Barrier derivation
+
+`RGAccess` is an enum describing how a pass uses a resource. A compile-time `kAccessTable` maps every `RGAccess` value to `(VkPipelineStageFlags, VkAccessFlags, VkImageLayout)`. The graph derives every `vkCmdPipelineBarrier` call from this table — passes never emit barriers manually.
+
+| `RGAccess` | Stage | Access | Layout |
+|---|---|---|---|
+| `None` | `TOP_OF_PIPE` | 0 | `UNDEFINED` |
+| `ColorWrite` | `COLOR_ATTACHMENT_OUTPUT` | `COLOR_ATTACHMENT_WRITE` | `COLOR_ATTACHMENT_OPTIMAL` |
+| `DepthWrite` | `EARLY_FRAGMENT_TESTS \| LATE_FRAGMENT_TESTS` | `DEPTH_STENCIL_WRITE \| READ` | `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` |
+| `DepthRead` | `EARLY_FRAGMENT_TESTS` | `DEPTH_STENCIL_READ` | `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` |
+| `ShaderRead` | `FRAGMENT_SHADER` | `SHADER_READ` | `SHADER_READ_ONLY_OPTIMAL` |
+| `ShaderReadWrite` | `COMPUTE_SHADER` | `SHADER_READ \| WRITE` | `GENERAL` |
+| `TransferRead` | `TRANSFER` | `TRANSFER_READ` | `TRANSFER_SRC_OPTIMAL` |
+| `TransferWrite` | `TRANSFER` | `TRANSFER_WRITE` | `TRANSFER_DST_OPTIMAL` |
+| `Present` | `BOTTOM_OF_PIPE` | 0 | `PRESENT_SRC_KHR` |
+
+> `DepthRead` uses `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` (not `READ_ONLY_OPTIMAL`) for MoltenVK compatibility. Read-only depth testing works correctly when `depthWriteEnable = VK_FALSE` in the pipeline.
+
+**Barrier emission algorithm** (runs in `Execute()` per frame, before each pass):
+
+```mermaid
+flowchart TD
+    A["For each Write/Read in pass"]
+    B{"RuntimeState.Layout == dst.Layout\nAND RuntimeState.Access == dst.Access?"}
+    C["Skip — resource already in target state"]
+    D["Build VkImageMemoryBarrier\noldLayout = RuntimeState.Layout\nnewLayout = dst.Layout\nsrcAccess = RuntimeState.Access\ndstAccess = dst.Access\n+ correct aspect (depth vs colour)"]
+    E["Accumulate srcStageMask |= RuntimeState.Stage\ndstStageMask |= dst.Stage"]
+    F["Update RuntimeState = {dst.Stage, dst.Access, dst.Layout}"]
+    G{"Any barriers accumulated?"}
+    H["vkCmdPipelineBarrier(srcStage, dstStage, barriers)"]
+    I["pass.Callback->Execute(...)"]
+
+    A --> B
+    B -- yes --> C
+    B -- no --> D --> E --> F --> G
+    G -- yes --> H --> I
+    G -- no --> I
+```
+
+**Example: FrameDepth across three consecutive passes**
+
+```
+Frame start: FrameDepth.RuntimeState = {TOP_OF_PIPE, 0, UNDEFINED}
+
+DepthPrePass  (DepthWrite)  → barrier UNDEFINED → DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                               RuntimeState = {EARLY|LATE, DEPTH_WRITE|READ, DEPTH_STENCIL_ATTACHMENT_OPTIMAL}
+
+GbufferPass   (DepthRead)   → memory-only barrier (no layout change; only access mask differs)
+                               RuntimeState = {EARLY_FRAGMENT, DEPTH_READ, DEPTH_STENCIL_ATTACHMENT_OPTIMAL}
+
+LightingPass  (ShaderRead)  → barrier DEPTH_STENCIL_ATTACHMENT_OPTIMAL → SHADER_READ_ONLY_OPTIMAL
+                               RuntimeState = {FRAGMENT_SHADER, SHADER_READ, SHADER_READ_ONLY_OPTIMAL}
+
+SkyboxPass    (DepthRead)   → barrier SHADER_READ_ONLY_OPTIMAL → DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                               RuntimeState = {EARLY_FRAGMENT, DEPTH_READ, DEPTH_STENCIL_ATTACHMENT_OPTIMAL}
+
+Frame N+1: RuntimeState carries across — no reset to UNDEFINED
+```
+
+### Layout tracking
+
+Each resource carries two state fields:
+
+| Field | Purpose | Initial value |
+|---|---|---|
+| `CurrentState` | Compile-time simulation — used by `BuildBarriers` to pre-compute static barriers | Reset to `UNDEFINED` at each `BuildLifetimes` call |
+| `RuntimeState` | Per-frame tracking — drives the live barrier algorithm in `Execute()` | `UNDEFINED` at startup; preserved across frames; reset to `UNDEFINED` on resize |
+
+`RuntimeState` starting at `UNDEFINED` ensures the very first barrier for each resource always performs a full layout + access transition, regardless of driver-internal state.
+
+### Transient render targets
+
+All render targets — including `FrameColor` and `FrameDepth` — are transient resources owned and allocated by the graph. No render target is an externally managed `Image2DBuffer` that passes hold a raw pointer to.
+
+- `DepthPrePass::Setup` declares `FrameDepth` via `WriteDepthAttachment`.
+- `LightingPass::Setup` declares `FrameColor` via `WriteColorAttachment`.
+- `GbufferPass::Setup` declares the three G-buffer targets (`GBufferAlbedoAO`, `GBufferNormalRoughness`, `GBufferMetallicEmissive`) via `WriteColorAttachment` and reads `FrameDepth` via `ReadDepth`.
+
+### Viewport resize
+
+Resize uses a swap-and-reuse strategy to keep `TextureHandle` indices stable across frames:
+
+1. Save the old `VkFramebuffer` and `VkImage` handles.
+2. Allocate new `VkImage` / `VkImageView` at the new dimensions and write them into the existing `Image2DBuffer` slot in place — the `TextureHandle` index does not change.
+3. Submit the old Vulkan objects to `DeferFree`; they are destroyed after the GPU timeline value covering the last frame that referenced them completes.
+
+Descriptor sets that reference the bindless `TextureArray` remain valid across resize because the `TextureHandle` index is unchanged.
+
+### Pass order
+
 ```mermaid
 flowchart LR
     DP["DepthPrePass\ndepth_prepass_scene shader\nDrawIndirect — all scene meshes\ndepth only"]
-    SP["SkyboxPass\nskybox shader\nDrawIndexed(36)\nbuiltin cube"]
+    GBP["GbufferPass\ng_buffer shader\nDrawIndirect — all scene meshes\nwrites 3 G-buffer RTs\nreads FrameDepth"]
+    LP["LightingPass\ndeferred_lighting shader\nDraw(3) full-screen triangle\nreads G-buffer + FrameDepth\nwrites FrameColor"]
+    SP["SkyboxPass\nskybox shader\nDrawIndexed(36)\nbuiltin cube\n(disabled by default)"]
     GP["GridPass\ninfinite_grid shader\nDrawIndexed(6)\nbuiltin quad"]
-    GBP["GbufferPass\ng_buffer shader\nDrawIndirect — all scene meshes\nfull G-buffer"]
-    LP["LightingPass\ndeferred_lighting shader\nDraw(3)\nfull-screen triangle"]
 
-    DP --> SP --> GP --> GBP --> LP
+    DP --> GBP --> LP --> SP --> GP
 ```
 
 ### Scene passes (DepthPrePass, GbufferPass)
 
 Use `vkCmdDrawIndirect` with a pre-built `VkDrawIndirectCommand[]` array uploaded into the per-frame `FrameHeap`. `AppRenderPipeline::Tick` rebuilds the array whenever `InstancesDirty` is set.
+
+### RenderGraph public API
+
+| Method | Description |
+|---|---|
+| `GetPass(name)` | Returns `RGPass*` — O(1) typed-index lookup; for setup and configuration only |
+| `SetPassEnabled(name, bool)` | Toggles a pass on or off at runtime without recompiling the graph |
+
+### RenderGraphResourceBuilder (Setup phase)
+
+| Method | Effect |
+|---|---|
+| `WriteColorAttachment(name, spec)` | Declares a transient color render target owned by the graph |
+| `WriteDepthAttachment(name, spec)` | Declares a transient depth render target owned by the graph |
+| `ReadTexture(name, binding_key)` | Declares a sampled texture read; resource transitions to `ShaderRead` |
+| `ReadDepth(name)` | Declares a depth read; resource stays in `DEPTH_STENCIL_ATTACHMENT_OPTIMAL` |
+| `AttachRenderTarget(name, handle)` | Attaches an external `TextureHandle` not owned by the graph |
+
+### RenderGraphResourceInspector
+
+| Method | Description |
+|---|---|
+| `GetTextureHandle(RGResourceHandle)` | Returns `TextureHandle` — O(1) array dereference |
+| `GetRenderTarget(name)` | Returns `TextureHandle` by name |
+| `GetTexture(name)` | Returns `TextureHandle` by name |
+
+### IRenderGraphCallbackPass interface
+
+Existing passes compile without modification. The three virtual methods are unchanged:
+
+| Method | Phase | Purpose |
+|---|---|---|
+| `Setup(device, name, res_builder, res_inspector)` | Compile | Declare reads and writes via `res_builder` |
+| `Compile(device, scene, pass_builder, res_inspector, output_pass)` | Compile | Create Vulkan pipeline objects |
+| `Execute(device, res_inspector, scene, pass, framebuffer, cb)` | Execute | Record `vkCmd*` calls into `cb` |
+
+---
+
+## G-Buffer Layout
+
+GbufferPass writes three transient color attachments plus the shared `FrameDepth` depth attachment from DepthPrePass. World-space position is not stored as a separate render target — it is reconstructed from depth in LightingPass.
+
+| Attachment | Name | Format | Contents |
+|---|---|---|---|
+| RT0 | `GBufferAlbedoAO` | `R8G8B8A8_UNORM` | RGB: albedo. A: ambient occlusion (ORM texture R channel) |
+| RT1 | `GBufferNormalRoughness` | `R16G16B16A16_SFLOAT` | RGB: world-space normal packed from ±1 to [0,1] via `n * 0.5 + 0.5`. A: roughness (ORM texture G channel) |
+| RT2 | `GBufferMetallicEmissive` | `R8G8B8A8_UNORM` | R: metallic (ORM texture B channel). G: emissive intensity. BA: reserved |
+| Depth | `FrameDepth` | device depth format | Shared from DepthPrePass via `ReadDepth`; not stored as a color channel |
+
+ORM texture channel mapping: R = occlusion, G = roughness, B = metallic.
+
+---
+
+## LightingPass — Deferred PBR
+
+LightingPass is a full-screen triangle pass that reads the three G-buffer targets and `FrameDepth` as `ShaderRead` inputs, plus a `LightBuffer` SSBO, and writes the final shaded result to `FrameColor`.
+
+### Light data
+
+`LightArrayUBO` is uploaded each frame:
+
+```
+DirectionalLights[4]
+    Direction   vec4
+    Color       vec4
+    Intensity   float
+
+PointLights[8]
+    Position    vec4
+    Color       vec4
+    Intensity   float
+    Radius      float
+
+DirectionalCount  uint
+PointCount        uint
+```
+
+### BRDF
+
+Cook-Torrance specular BRDF:
+
+- Distribution: GGX (Trowbridge-Reitz)
+- Geometry: Smith (GGX correlated)
+- Fresnel: Schlick approximation
+
+### Position reconstruction
+
+World-space position is reconstructed from the depth buffer using the inverse view-projection matrix. `Camera.InvViewProj` is added to `UBOCameraLayout` and exposed in `geometry_bindings.glsl`.
+
+```
+ndc.xy  = uv * 2.0 - 1.0
+ndc.z   = sample(FrameDepth, uv)
+world   = InvViewProj * vec4(ndc, 1.0)
+world  /= world.w
+```
+
+### Tone mapping
+
+Reinhard tone mapping followed by gamma correction (`pow(color, 1.0/2.2)`) is applied at the end of the lighting shader before writing to `FrameColor`.
 
 ---
 
@@ -307,6 +509,7 @@ See [Memory Management — Arena-Allocated Vulkan Objects](Memory-Management#are
 
 | PR | Area | What was fixed |
 |---|---|---|
+| [#641](https://github.com/JeanPhilippeKernel/RendererEngine/pull/641) | Rendering | Render graph redesign (typed indices, `RGAccess` barrier table), deferred PBR pipeline (3-RT G-buffer + LightingPass with Cook-Torrance BRDF), stable viewport resize via swap-and-reuse slot |
 | [#634](https://github.com/JeanPhilippeKernel/RendererEngine/pull/634) | Material/texture | Material texture handles now bound to mesh submeshes at draw time; `IngestMaterial` self-heals missing texture handles via path fallback; `.zmesh` drag-drop loads associated `.zematerial` files |
 | [#633](https://github.com/JeanPhilippeKernel/RendererEngine/pull/633) | Importer | GLB texture extraction fixed: `fastgltf::visitor` + `std::visit` dispatch failure replaced with explicit `std::get_if` chains; texture loop optimized (pre-resolved buffer ptrs, `fopen`/`fwrite`, no heap in hot path) |
 | [#632](https://github.com/JeanPhilippeKernel/RendererEngine/pull/632) | Importer | Dangling path pointers in `AssetImporterUIComponent`; `.zematerial` routing to wrong directory; GltfImporter texture `dest_dir` dropped workspace; codec writes migrated to VFS atomic rename |
