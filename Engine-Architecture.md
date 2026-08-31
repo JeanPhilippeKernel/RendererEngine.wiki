@@ -2,7 +2,7 @@
 
 Authoritative reference for ZEngine's overall architecture — threads, communication, and how all subsystems fit together. Update it when a significant architectural change lands in `develop`.
 
-See also: [Rendering Domain](Rendering-Domain) · [Memory Management](Memory-Management) · [Asset Manager](Asset-Manager)
+See also: [Rendering Domain](Rendering-Domain) · [Memory Management](Memory-Management) · [Asset Manager](Asset-Manager) · [ZUI System](ZUI-System)
 
 ---
 
@@ -63,7 +63,7 @@ The render thread is launched **before** `MainThreadRun()` begins and joined **f
 ```
 loop (until s_close_requested):
 
-  1. PollEvent()                    GLFW platform event pump
+  1. PollEvent()                    GLFW platform event pump; events feed ZUIContext
   2. VFSContext::Tick()             Drain FileWatcher debounce queue
   3. skip frame if minimized
   4. frame_timer.End()             Measure raw delta (clamped 250 ms)
@@ -82,13 +82,20 @@ loop (until s_close_requested):
 
   9. MainThreadScheduler::Drain()   Execute callbacks posted by background threads
 
- 10. g_app->Update(raw_dt)         Editor/game non-ECS update, layer updates
+ 10. g_app->OnUpdate(raw_dt)       Subclass update (Editor: viewport hover → camera gate)
+     CameraController→Update(dt)   After OnUpdate so hover state is current
 
- 11. Build RenderPayload            PrepareScene + OnRenderUI (ImGui)
+ 11. Build RenderPayload (if mailbox slot available):
+       BeginOverlayFrame → ZUIBeginFrame(ctx, dt)
+       OnRenderUI() → ZUILayer::Render() — build ZUI box tree
+       EndOverlayFrame → ZUIEndFrame (ZUILayoutSolve + ZUIInteractionPass)
+       FillOverlayPayload → ZUIRenderer::PreparePayload (DFS → draw list)
+       SyncECSToRenderScene(alpha) + PrepareScene
+       MailBoxBufferHead.store(next, release)
 
- 12. Mailbox write (lock-free)      Push payload to render thread
-
- 13. FrameRateCap::Wait()          vsync-off only: cap at 300 FPS
+ 12. FrameRateCap::Wait()          Applied unconditionally — including when mailbox is
+                                    full (buffer-full continue also calls Wait so the
+                                    main loop never spins at 100k+ Hz)
 ```
 
 ---
@@ -123,11 +130,16 @@ loop (until s_request_terminate):
        GbufferPass   → DrawIndirect   (all scene meshes, full G-buffer)
        LightingPass  → Draw(3)        (full-screen deferred lighting triangle)
 
-  6. ImGuiRenderer::Render            Upload vertex/index, record ImGui draw commands
+  6. ZUIRenderer::Submit              Upload ZUIDrawVtx/Idx, scissor/tex batches,
+                                      DrawIndexed via ZUIPass (targets swapchain)
 
   7. Swapchain::Present               Submit + present, advance timeline semaphore
 
   8. RRM::EndFrame(frame_index)       Drain DeferredFreeQueue for this slot
+
+  9. render_timer.End()               Sample wall-clock delta (includes vsync wait)
+     g_engine_ctx→SmoothedDeltaTime = render_timer.SmoothedDelta()
+                                       Written here so FPS display reflects true GPU rate
 ```
 
 The render thread never writes ECS state. It reads only from the `RenderPayload` and `RenderScene::MeshInstance[]` (seqlock snapshot).
@@ -518,7 +530,7 @@ flowchart TD
     ECS["ECS::ActorManager::Shutdown\nECS::Scene::Shutdown"]
     RRM["RRM::Shutdown\nQueueWaitAll · destroy upload pools · free global buffers"]
     AM["AssetManager::Shutdown"]
-    ARP["AppRenderPipeline::Shutdown\nRenderGraph::Dispose (pipelines, framebuffers)\nImGuiRenderer::Deinitialize"]
+    ARP["AppRenderPipeline::Shutdown\nRenderGraph::Dispose (pipelines, framebuffers)\nZUIRenderer::Deinitialize"]
     VFS["VFS::Shutdown"]
     DEV1["VulkanDevice::Deinitialize\nQueueWaitAll · first PendingFree drain\nSwapchainPtr→Dispose · CommandBufferMgr::Deinit\nsecond PendingFree drain"]
     WIN["Window::Deinitialize"]
