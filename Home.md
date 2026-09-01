@@ -1,6 +1,6 @@
-# ZEngine Wiki
+# Zodiac Engine (ZEngine) — Documentation
 
-Welcome to the ZEngine wiki — the reference documentation for the engine's architecture, systems, and design decisions.
+Welcome to the Zodiac Engine wiki — the reference documentation for ZEngine's architecture, systems, and design decisions.
 
 ## Pages
 
