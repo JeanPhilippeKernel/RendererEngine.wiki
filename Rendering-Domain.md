@@ -277,6 +277,8 @@ Resize uses a swap-and-reuse strategy to keep `TextureHandle` indices stable acr
 
 Descriptor sets that reference the bindless `TextureArray` remain valid across resize because the `TextureHandle` index is unchanged.
 
+> **Gotcha (found via [#736](https://github.com/JeanPhilippeKernel/RendererEngine/issues/736), fixed in [#738](https://github.com/JeanPhilippeKernel/RendererEngine/pull/738)/[#739](https://github.com/JeanPhilippeKernel/RendererEngine/pull/739)):** step 3's guarantee depends entirely on the CPU-side timeline counter (`DeviceSwapchain::RenderTimelineNextValue`, used by `VulkanDevice::DeferFree` to stamp every entry) never moving *backward*. `DeviceSwapchain::AcquireNextImage`'s swapchain-recreation path used to resync that counter to `vkGetSemaphoreCounterValue`'s current "completed" value after waiting on a fence set sized `SwapchainImageCount` — smaller than the engine's real in-flight depth (`FrameContextPoolSize = BufferredFrameCount * 4`). On fast/rapid resize this made `DeferFree` stamp entries (including viewport render targets disposed via this exact swap-and-reuse path) with an already-satisfied timeline value, so `Drain()` destroyed them immediately — while a genuinely in-flight command buffer from a frame beyond the waited-on slots still referenced them (`vkDestroyFramebuffer`/`vkDestroyImage ... currently in use by VkCommandBuffer`). Removed the backward resync entirely — the counter is already correct on its own, incremented exactly once per real submission — and widened the pre-recreation wait to cover the full frame-context pool as defense-in-depth.
+
 ### Pass order
 
 ```mermaid

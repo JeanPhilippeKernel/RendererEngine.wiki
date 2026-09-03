@@ -209,6 +209,8 @@ DockTree root
 
 **Layout persistence:** `ZUIDockSerial` saves/loads the full dock tree (v4 format) to `ZodiacEngine/Settings/zui_layout.ini` via `EngineAssetsBackend`. The file is written when `LayoutDirty` is set (panel close, divider drag, resize).
 
+> **Gotcha (found via [#732](https://github.com/JeanPhilippeKernel/RendererEngine/issues/732), fixed in [#733](https://github.com/JeanPhilippeKernel/RendererEngine/pull/733)/[#737](https://github.com/JeanPhilippeKernel/RendererEngine/pull/737)):** `ZUIDockLayout`'s internal `LayoutNode()` computes a split's last child as an exact remainder (`x1 - cursor`), with no floor. Stale absolute `SizePx` values — left behind by a window resize or a fresh dock insertion that hasn't been re-proportioned yet — could push that remainder negative. The negative rect then flowed unclamped all the way to `ZUIRenderer`'s scissor setup, where a negative float cast to `uint32_t` wraps to a huge value, tripping `vkCmdSetScissor`'s overflow validation. Two fixes were needed, not one: `LayoutNode()` now floors every computed span to `kMinPanelPx` (60px) for **every** child, not just the last one; separately, `ZUIDockLayout` also floors the **root** rect itself, because `LayoutNode()`'s per-child clamp never runs at all when the dock tree's root is itself a leaf (a single docked panel, no splits yet) — that path bypasses the per-child loop entirely.
+
 ---
 
 ## Renderer

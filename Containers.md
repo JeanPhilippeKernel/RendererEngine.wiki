@@ -67,6 +67,15 @@ secure_memcpy(h.LocalTransforms.data(), count * sizeof(Mat4f), src, count * size
 linear arena, if the block was the last allocation it extends in-place; otherwise it allocates a new
 block and abandons the old one. Prefer pre-sizing to avoid wasted arena space.
 
+**Slab-backed alternative:** `init(TLSFSlab* slab, initial_capacity)` backs the array with a
+[`TLSFSlab`](Memory-Management#cpu-memory--tlsfslab) instead of an `ArenaAllocator`. `reserve()`
+then calls `slab->Realloc`, which extends in-place whenever the physically adjacent block is free —
+no abandoned dead blocks even when the array doesn't happen to be the arena's most recent allocation.
+`UnorderedHashMap::init(TLSFSlab*, slot_capacity)` works the same way for `rehash()`. Use this for
+containers that both grow unpredictably and live long enough for the arena-abandonment waste to
+matter — `AssetManager`'s long-lived containers (`Meshes`, `Materials`, etc.) do this via a
+dedicated `ContainerSlab`.
+
 ---
 
 ## UnorderedHashMap\<K, V\>
@@ -236,7 +245,8 @@ map.init(&arena, 20);
 
 **Rehash wastes arena space:**
 Every `reserve()` call allocates a new block and abandons the old one — arena allocators cannot
-free individual allocations. Pre-size with `init` so `reserve` is never needed.
+free individual allocations. Pre-size with `init` so `reserve` is never needed, or back the
+container with a `TLSFSlab` (see [Array\<T\>](#arrayt)) if pre-sizing isn't practical.
 
 **Wrong sizeof in memcpy:**
 When copying element arrays, use `sizeof` of the actual element type, not the container struct.

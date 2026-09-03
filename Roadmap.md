@@ -39,6 +39,22 @@ All assigned to [@jnyfah](https://github.com/jnyfah). Dependencies flow left to 
 | [#651](https://github.com/JeanPhilippeKernel/RendererEngine/issues/651) | Inspector generic loop — replaces per-component blocks | #647, #649, #650 |
 | [#652](https://github.com/JeanPhilippeKernel/RendererEngine/issues/652) | `AddComponentRaw` + "Add Component" button (Phase 2) | #651 |
 
+#### Memory and rendering hardening (recently shipped)
+
+Found through daily-driving the editor rather than planned up front — the kind of bug that only surfaces once real usage exercises a code path design-time review missed.
+
+| PR / Issue | What it fixed |
+|---|---|
+| [#728](https://github.com/JeanPhilippeKernel/RendererEngine/pull/728) | `CreateSubArena` no longer eagerly commits the full sub-arena on Windows; `mmap` overcommit on macOS/Linux |
+| [#731](https://github.com/JeanPhilippeKernel/RendererEngine/pull/731) | Root cause of the Windows startup crash — `m_mem_page_size` was 32-bit `unsigned long` on Windows' LLP64, truncating the page-align commit mask past 4 GB. `ArenaAllocator`/`PoolAllocator` also gained deleted copy ctors + move semantics. |
+| [#733](https://github.com/JeanPhilippeKernel/RendererEngine/pull/733), [#737](https://github.com/JeanPhilippeKernel/RendererEngine/pull/737) | `ZUIDockLayout`/`LayoutNode` could hand a negative-size rect to the renderer's scissor setup on fast dock/resize — two separate unclamped code paths, both floored to `kMinPanelPx` |
+| [#734](https://github.com/JeanPhilippeKernel/RendererEngine/pull/734) | `GltfImporter`/`FbxImporter` crashed in meshopt on out-of-range submesh indices from malformed/cross-contaminated source files — now validated and skipped per-submesh instead of underflowing |
+| [#738](https://github.com/JeanPhilippeKernel/RendererEngine/pull/738), [#739](https://github.com/JeanPhilippeKernel/RendererEngine/pull/739) | Fast viewport/window resize could destroy `VkFramebuffer`/`VkImage` objects still referenced by an in-flight command buffer — a backward-moving CPU timeline counter in swapchain recreation, plus an undersized pre-recreation fence wait. *Awaiting confirmation on the original Windows + Intel iGPU repro.* |
+
+TLSF allocator work (Phase 1 + Phase 2, see [Memory Management](Memory-Management#cpu-memory--tlsfslab)) landed in the same window: [#726](https://github.com/JeanPhilippeKernel/RendererEngine/pull/726), [#727](https://github.com/JeanPhilippeKernel/RendererEngine/pull/727), [#729](https://github.com/JeanPhilippeKernel/RendererEngine/pull/729). `Bitmap`'s API was reshaped for clarity in [#730](https://github.com/JeanPhilippeKernel/RendererEngine/pull/730).
+
+The ZUI editor UI (dockable panels, retained box-tree layout, VS Code-style docking — see [ZUI System](ZUI-System)) replaced the old ImGui-based editor UI in this window too, merged via PR #679.
+
 ---
 
 ## Milestone: First steps (0.4.0) — completed
@@ -82,6 +98,6 @@ Systems planned after 1.0.0 closes:
 | **GPU culling (advanced)** | Planned | Cluster-based deferred culling, draw call sorting — CPU frustum culling lands in 1.0.0 |
 | **Lightmap baking** | Planned | Offline lightmap generation |
 | **Texture compression** | Planned | KTX2 / BCn / ASTC |
-| **UI system** | Planned | In-game immediate-mode UI over retained tree |
+| **In-game UI** | Planned | Immediate-mode API for game code over ZUI's retained box tree. Distinct from the editor's own UI, which shipped — see [ZUI System](ZUI-System). |
 | **Text rendering** | Planned | MSDF font atlas, UTF-8 layout, localization |
 | **Plugin SDK** | Planned | C++ plugin system, Python host |
